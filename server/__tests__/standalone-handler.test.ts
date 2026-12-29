@@ -1,4 +1,4 @@
-import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
@@ -194,6 +194,21 @@ describe('standalone-handler', () => {
         new Request('http://127.0.0.1/api/unknown'),
       );
       expect(unknownApiRes.status).toBe(404);
+
+      const savedPdf = path.join(pdfDir, 'arxiv', 'arxiv', 'pdf', '0704', '0704.0001v1.pdf');
+      mkdirSync(path.dirname(savedPdf), { recursive: true });
+      writeFileSync(savedPdf, Buffer.from('%PDF-1.5'));
+
+      const downloadedRes = await handler(
+        new Request('http://127.0.0.1/api/papers?downloadedOnly=true'),
+      );
+      expect(downloadedRes.status).toBe(200);
+      const downloaded = (await downloadedRes.json()) as {
+        total: number;
+        items: Array<{ id: string }>;
+      };
+      expect(downloaded.total).toBe(1);
+      expect(downloaded.items.map((p) => p.id)).toEqual(['0704.0001']);
     } finally {
       await service.dispose();
     }

@@ -40,6 +40,7 @@ export async function fetchPapers(
   if (query.yearMonth?.trim()) params.set('yearMonth', query.yearMonth.trim());
   if (query.hasDoi) params.set('hasDoi', 'true');
   if (query.hasJournal) params.set('hasJournal', 'true');
+  if (query.downloadedOnly) params.set('downloadedOnly', 'true');
   if (query.sort) params.set('sort', query.sort);
   if (query.page) params.set('page', String(query.page));
   if (query.pageSize) params.set('pageSize', String(query.pageSize));

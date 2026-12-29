@@ -261,6 +261,9 @@ function parsePaperQuery(params: URLSearchParams): PaperQuery {
     hasDoi: params.get('hasDoi') === 'true' || params.get('hasDoi') === '1',
     hasJournal:
       params.get('hasJournal') === 'true' || params.get('hasJournal') === '1',
+    downloadedOnly:
+      params.get('downloadedOnly') === 'true' ||
+      params.get('downloadedOnly') === '1',
     sort: sortParam && VALID_SORTS.has(sortParam) ? sortParam : undefined,
     page: Number.isFinite(pageRaw) && pageRaw >= 1 ? Math.floor(pageRaw) : 1,
     pageSize:

@@ -11,6 +11,7 @@ import type {
   PaperQuery,
 } from './types.ts';
 import { findPaperByIdInJsonl, scanJsonlPapers } from './jsonl-scanner.ts';
+import { listDownloadedArxivIds } from './pdf-proxy.ts';
 import {
   buildSqliteIndex,
   isIndexValid,
@@ -38,6 +39,7 @@ const FALLBACK_CATEGORIES: CategoryCount[] = [
 export interface CatalogServiceOptions {
   metadataPath: string;
   cacheDir: string;
+  localPdfDir?: string;
   autoIndex?: boolean;
   useWorker?: boolean;
   dbFileName?: string;
@@ -46,6 +48,7 @@ export interface CatalogServiceOptions {
 export class CatalogService {
   readonly metadataPath: string;
   readonly cacheDir: string;
+  readonly localPdfDir: string;
   readonly dbPath: string;
   private readonly autoIndex: boolean;
   private readonly useWorker: boolean;
@@ -65,6 +68,9 @@ export class CatalogService {
   constructor(options: CatalogServiceOptions) {
     this.metadataPath = path.resolve(options.metadataPath);
     this.cacheDir = path.resolve(options.cacheDir);
+    this.localPdfDir = options.localPdfDir
+      ? path.resolve(options.localPdfDir)
+      : path.join(this.cacheDir, 'pdfs');
     this.dbPath = path.join(
       this.cacheDir,
       options.dbFileName ?? 'arxiv-index.sqlite',
@@ -260,10 +266,16 @@ export class CatalogService {
   }
 
   async queryPapers(query: PaperQuery = {}): Promise<PaginatedPapersResponse> {
+    const effectiveQuery: PaperQuery = query.downloadedOnly
+      ? {
+          ...query,
+          ids: Array.from(listDownloadedArxivIds(this.localPdfDir)),
+        }
+      : query;
     if (this.reader) {
-      return this.reader.queryPapers(query);
+      return this.reader.queryPapers(effectiveQuery);
     }
-    return scanJsonlPapers(this.metadataPath, query, {
+    return scanJsonlPapers(this.metadataPath, effectiveQuery, {
       mode: this.mode === 'indexing' ? 'indexing' : 'streaming',
     });
   }

@@ -70,6 +70,7 @@ export function App() {
   const [yearMonth, setYearMonth] = useState('');
   const [hasDoi, setHasDoi] = useState(false);
   const [hasJournal, setHasJournal] = useState(false);
+  const [downloadedOnly, setDownloadedOnly] = useState(false);
   const [sort, setSort] = useState<PaperSortOrder>('newest');
   const [page, setPage] = useState(1);
   const [pageSize, setPageSize] = useState(20);
@@ -201,6 +202,7 @@ export function App() {
         yearMonth: yearMonth || undefined,
         hasDoi,
         hasJournal,
+        downloadedOnly,
         sort,
         page,
         pageSize,
@@ -230,6 +232,7 @@ export function App() {
     yearMonth,
     hasDoi,
     hasJournal,
+    downloadedOnly,
     sort,
     page,
     pageSize,
@@ -284,6 +287,7 @@ export function App() {
     setYearMonth('');
     setHasDoi(false);
     setHasJournal(false);
+    setDownloadedOnly(false);
     setSort('newest');
     setPage(1);
   };
@@ -300,7 +304,7 @@ export function App() {
   };
 
   const hasAnyFilter = Boolean(
-    searchText || category || yearMonth || hasDoi || hasJournal,
+    searchText || category || yearMonth || hasDoi || hasJournal || downloadedOnly,
   );
 
   return (
@@ -374,6 +378,11 @@ export function App() {
                 hasJournal={hasJournal}
                 onHasJournalChange={(next) => {
                   setHasJournal(next);
+                  setPage(1);
+                }}
+                downloadedOnly={downloadedOnly}
+                onDownloadedOnlyChange={(next) => {
+                  setDownloadedOnly(next);
                   setPage(1);
                 }}
                 sort={sort}
@@ -547,6 +556,11 @@ export function App() {
         onSelectCategory={handleSelectCategory}
         onClose={() => setActivePaper(null)}
         onNotify={announce}
+        onDownloaded={() => {
+          if (downloadedOnly) {
+            setQueryNonce((n) => n + 1);
+          }
+        }}
       />
 
       {/* Centralized polite live region */}

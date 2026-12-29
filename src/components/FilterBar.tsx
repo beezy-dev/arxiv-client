@@ -26,6 +26,8 @@ export interface FilterBarProps {
   onHasDoiChange: (value: boolean) => void;
   hasJournal: boolean;
   onHasJournalChange: (value: boolean) => void;
+  downloadedOnly: boolean;
+  onDownloadedOnlyChange: (value: boolean) => void;
   sort: PaperSortOrder;
   onSortChange: (sort: PaperSortOrder) => void;
   viewMode: ViewMode;
@@ -48,6 +50,8 @@ export function FilterBar({
   onHasDoiChange,
   hasJournal,
   onHasJournalChange,
+  downloadedOnly,
+  onDownloadedOnlyChange,
   sort,
   onSortChange,
   viewMode,
@@ -180,6 +184,20 @@ export function FilterBar({
               className="text-xs font-medium text-foreground cursor-pointer select-none"
             >
               Published in Journal
+            </label>
+          </div>
+
+          <div className="flex items-center gap-2">
+            <Checkbox
+              id="filter-downloaded"
+              checked={downloadedOnly}
+              onCheckedChange={(checked) => onDownloadedOnlyChange(checked === true)}
+            />
+            <label
+              htmlFor="filter-downloaded"
+              className="text-xs font-medium text-foreground cursor-pointer select-none"
+            >
+              Downloaded
             </label>
           </div>
 

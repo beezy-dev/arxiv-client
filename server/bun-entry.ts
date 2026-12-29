@@ -57,6 +57,7 @@ if (opts.showHelp) {
 const service = new CatalogService({
   metadataPath: opts.metadataPath,
   cacheDir: opts.cacheDir,
+  localPdfDir: opts.localPdfDir,
   autoIndex: opts.autoIndex,
   useWorker: false,
 });

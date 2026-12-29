@@ -8,6 +8,8 @@ import {
   findLocalPdfPath,
   getLocalPdfStatus,
   InvalidArxivIdError,
+  listDownloadedArxivIds,
+  parseArxivIdFromPdfPath,
   readLocalPdfBuffer,
   resolveUpstreamPdfUrls,
 } from '../pdf-proxy.ts';
@@ -182,5 +184,30 @@ describe('pdf-proxy', () => {
         htmlFetch as unknown as typeof fetch,
       ),
     ).rejects.toThrow(/not a valid PDF/);
+  });
+
+  it('extracts modern and legacy arXiv IDs from local PDF filenames and ignores temp files', () => {
+    expect(parseArxivIdFromPdfPath('/pdfs/2612.41457v1.pdf')).toBe('2612.41457');
+    expect(parseArxivIdFromPdfPath('/pdfs/0704.0001.pdf')).toBe('0704.0001');
+    expect(parseArxivIdFromPdfPath('/pdfs/gr-qc9801108v1.pdf')).toBe('gr-qc/9801108');
+    expect(
+      parseArxivIdFromPdfPath('/pdfs/gr-qc/pdf/9801/9801108v1.pdf', '/pdfs'),
+    ).toBe('gr-qc/9801108');
+    expect(parseArxivIdFromPdfPath('/pdfs/0704.0001v1.pdf.tmp-123')).toBeNull();
+    expect(parseArxivIdFromPdfPath('/pdfs/notes.txt')).toBeNull();
+
+    expect(Array.from(listDownloadedArxivIds(path.join(tempDir, 'missing')))).toEqual([]);
+
+    const modernFile = path.join(tempDir, 'arxiv', 'arxiv', 'pdf', '2612', '2612.41457v1.pdf');
+    const legacyFile = path.join(tempDir, 'arxiv', 'gr-qc', 'pdf', '9801', 'gr-qc9801108v1.pdf');
+    const tempFile = path.join(tempDir, 'arxiv', 'arxiv', 'pdf', '2612', '2612.99999v1.pdf.tmp-1');
+    mkdirSync(path.dirname(modernFile), { recursive: true });
+    mkdirSync(path.dirname(legacyFile), { recursive: true });
+    writeFileSync(modernFile, Buffer.from('%PDF-1.5'));
+    writeFileSync(legacyFile, Buffer.from('%PDF-1.5'));
+    writeFileSync(tempFile, Buffer.from('%PDF-1.5'));
+
+    const ids = listDownloadedArxivIds(tempDir);
+    expect(Array.from(ids).sort()).toEqual(['2612.41457', 'gr-qc/9801108']);
   });
 });

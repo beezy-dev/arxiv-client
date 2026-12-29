@@ -127,6 +127,10 @@ function getPaperYearMonth(paper: ArxivPaper): string {
 }
 
 export function matchesPaperQuery(paper: ArxivPaper, query: PaperQuery): boolean {
+  if (Array.isArray(query.ids) && !query.ids.includes(paper.id)) {
+    return false;
+  }
+
   if (query.category) {
     const target = query.category.trim();
     if (target) {
@@ -393,6 +397,96 @@ async function scanJsonlBackwards(
   return { items, matchedCount, partial };
 }
 
+async function binarySearchSectionById(
+  handle: Awaited<ReturnType<typeof open>>,
+  startOffset: number,
+  endOffset: number,
+  targetId: string,
+  fileSize: number,
+): Promise<ArxivPaper | null> {
+  let low = startOffset;
+  let high = endOffset;
+
+  while (high - low > 32 * 1024) {
+    const mid = Math.floor((low + high) / 2);
+    const sampledId = await sampleIdAtOffset(handle, mid, fileSize);
+    if (!sampledId) {
+      break;
+    }
+    if (sampledId === targetId) {
+      break;
+    }
+    if (sampledId < targetId) {
+      low = mid;
+    } else {
+      high = mid;
+    }
+  }
+
+  const windowStart = Math.max(startOffset, low - 4096);
+  const windowEnd = Math.min(endOffset, high + 32 * 1024);
+  const windowSize = Math.max(0, windowEnd - windowStart);
+  if (windowSize === 0) return null;
+
+  const buf = Buffer.allocUnsafe(windowSize);
+  const { bytesRead } = await handle.read(buf, 0, windowSize, windowStart);
+  const slice = buf.subarray(0, bytesRead);
+
+  let pos = windowStart === 0 ? 0 : slice.indexOf(0x0a) + 1;
+  if (windowStart !== 0 && pos === 0) return null;
+
+  const needle = Buffer.from(`"id":"${targetId}"`, 'utf8');
+  const needleSpaced = Buffer.from(`"id": "${targetId}"`, 'utf8');
+
+  while (pos < slice.length) {
+    const nl = slice.indexOf(0x0a, pos);
+    const lineBuf = nl === -1 ? slice.subarray(pos) : slice.subarray(pos, nl);
+    if (lineBuf.length > 0 && (lineBuf.includes(needle) || lineBuf.includes(needleSpaced))) {
+      try {
+        const parsed = JSON.parse(lineBuf.toString('utf8').trim()) as ArxivPaper;
+        if (parsed.id === targetId) {
+          return parsed;
+        }
+      } catch {
+        // ignore malformed lines
+      }
+    }
+    if (nl === -1) break;
+    pos = nl + 1;
+  }
+
+  return null;
+}
+
+async function lookupPapersByIdsInLargeJsonl(
+  filePath: string,
+  fileSize: number,
+  ids: ReadonlyArray<string>,
+): Promise<ArxivPaper[]> {
+  const uniqueIds = Array.from(new Set(ids));
+  if (uniqueIds.length === 0) return [];
+
+  const modernEnd = await findModernSectionEndOffset(filePath, fileSize);
+  const handle = await open(filePath, 'r');
+  const found: ArxivPaper[] = [];
+
+  try {
+    for (const id of uniqueIds) {
+      const isModern = MODERN_ID_PREFIX_RE.test(id);
+      const paper = isModern
+        ? await binarySearchSectionById(handle, 0, modernEnd, id, fileSize)
+        : await binarySearchSectionById(handle, modernEnd, fileSize, id, fileSize);
+      if (paper) {
+        found.push(paper);
+      }
+    }
+  } finally {
+    await handle.close();
+  }
+
+  return found;
+}
+
 export interface ScanJsonlOptions {
   maxScanRecords?: number;
   maxScanMs?: number;
@@ -416,10 +510,51 @@ export async function scanJsonlPapers(
       query.category?.trim() ||
       query.yearMonth?.trim() ||
       query.hasDoi ||
-      query.hasJournal,
+      query.hasJournal ||
+      Array.isArray(query.ids),
   );
 
+  if (Array.isArray(query.ids) && query.ids.length === 0) {
+    return {
+      items: [],
+      page,
+      pageSize,
+      total: 0,
+      hasMore: false,
+      mode: options.mode ?? 'streaming',
+      partial: false,
+      queryTimeMs: Date.now() - start,
+    };
+  }
+
   const fileSize = statSync(filePath).size;
+
+  // Large files with an explicit bounded ID list (e.g. "Downloaded" filter):
+  // O(log N) lookup per ID so results are exact, instant, and sorted properly.
+  if (
+    fileSize > SMALL_FILE_THRESHOLD_BYTES &&
+    Array.isArray(query.ids) &&
+    query.ids.length <= 500
+  ) {
+    const candidates = await lookupPapersByIdsInLargeJsonl(
+      filePath,
+      fileSize,
+      query.ids,
+    );
+    const matches = candidates.filter((paper) => matchesPaperQuery(paper, query));
+    matches.sort((a, b) => comparePapers(a, b, sort));
+    const items = matches.slice(skip, skip + pageSize);
+    return {
+      items,
+      page,
+      pageSize,
+      total: matches.length,
+      hasMore: skip + items.length < matches.length,
+      mode: options.mode ?? 'streaming',
+      partial: false,
+      queryTimeMs: Date.now() - start,
+    };
+  }
 
   // Small files: sort accurately in memory for deterministic results
   if (fileSize <= SMALL_FILE_THRESHOLD_BYTES) {

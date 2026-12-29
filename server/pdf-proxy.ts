@@ -1,4 +1,4 @@
-import { existsSync, statSync } from 'node:fs';
+import { existsSync, readdirSync, statSync } from 'node:fs';
 import { mkdir, readFile, rename, writeFile } from 'node:fs/promises';
 import path from 'node:path';
 import type { LocalPdfStatus, PdfSource } from './types.ts';
@@ -64,6 +64,78 @@ export function resolveUpstreamPdfUrls(
   if (mode === 'arxiv') return [arxivCandidate];
   if (mode === 'gcs') return [gcsCandidate];
   return requestedVersion ? [arxivCandidate, gcsCandidate] : [arxivCandidate, gcsCandidate];
+}
+
+export function parseArxivIdFromPdfPath(
+  filePath: string,
+  rootDir?: string,
+): string | null {
+  const baseName = path.basename(filePath);
+  if (!baseName.toLowerCase().endsWith('.pdf') || baseName.includes('.tmp-')) {
+    return null;
+  }
+
+  const modernMatch = /^(\d{4}\.\d{4,5})(?:v\d+)?\.pdf$/i.exec(baseName);
+  if (modernMatch && isValidArxivId(modernMatch[1])) {
+    return modernMatch[1];
+  }
+
+  const legacyPrefixedMatch = /^([a-z-]+)(\d{7})(?:v\d+)?\.pdf$/i.exec(baseName);
+  if (legacyPrefixedMatch) {
+    const candidate = `${legacyPrefixedMatch[1].toLowerCase()}/${legacyPrefixedMatch[2]}`;
+    if (isValidArxivId(candidate)) {
+      return candidate;
+    }
+  }
+
+  const legacyBareMatch = /^(\d{7})(?:v\d+)?\.pdf$/i.exec(baseName);
+  if (legacyBareMatch && rootDir) {
+    const rel = path.relative(path.resolve(rootDir), path.resolve(filePath));
+    const parts = rel.split(path.sep);
+    // Matches <archive>/pdf/<yymm>/<7digits>.pdf or arxiv/<archive>/pdf/<yymm>/<7digits>.pdf
+    const pdfIdx = parts.lastIndexOf('pdf');
+    if (pdfIdx >= 1) {
+      const archive = parts[pdfIdx - 1];
+      const candidate = `${archive}/${legacyBareMatch[1]}`;
+      if (isValidArxivId(candidate)) {
+        return candidate;
+      }
+    }
+  }
+
+  return null;
+}
+
+export function listDownloadedArxivIds(
+  localPdfDir: string | undefined,
+): Set<string> {
+  const ids = new Set<string>();
+  if (!localPdfDir) return ids;
+  const resolvedRoot = path.resolve(localPdfDir);
+  if (!existsSync(resolvedRoot)) return ids;
+
+  const walk = (dir: string) => {
+    let entries;
+    try {
+      entries = readdirSync(dir, { withFileTypes: true });
+    } catch {
+      return;
+    }
+    for (const entry of entries) {
+      const fullPath = path.join(dir, entry.name);
+      if (entry.isDirectory()) {
+        walk(fullPath);
+      } else if (entry.isFile()) {
+        const parsedId = parseArxivIdFromPdfPath(fullPath, resolvedRoot);
+        if (parsedId) {
+          ids.add(parsedId);
+        }
+      }
+    }
+  };
+
+  walk(resolvedRoot);
+  return ids;
 }
 
 export function findLocalPdfPath(

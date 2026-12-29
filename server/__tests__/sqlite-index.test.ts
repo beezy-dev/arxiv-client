@@ -154,4 +154,14 @@ describe('sqlite-core FTS5 indexer and reader', () => {
     const exact = await reader!.getPaperById('2003.01234');
     expect(exact?.title).toBe('Attention Is Scalable');
   });
+
+  it('filters by an explicit ids allowlist via json_each', async () => {
+    const empty = await reader!.queryPapers({ ids: [] });
+    expect(empty.total).toBe(0);
+    expect(empty.items).toEqual([]);
+
+    const subset = await reader!.queryPapers({ ids: ['gr-qc/9801108', '0704.0001'] });
+    expect(subset.total).toBe(2);
+    expect(subset.items.map((p) => p.id)).toEqual(['0704.0001', 'gr-qc/9801108']);
+  });
 });

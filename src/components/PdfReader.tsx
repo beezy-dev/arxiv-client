@@ -36,12 +36,13 @@ pdfjsLib.GlobalWorkerOptions.workerSrc = pdfWorkerUrl;
 export interface PdfReaderProps {
   paper: ArxivPaper;
   onNotify?: (message: string) => void;
+  onDownloaded?: (paper: ArxivPaper) => void;
   className?: string;
 }
 
 type ViewerEngine = 'pdfjs' | 'native';
 
-export function PdfReader({ paper, onNotify, className }: PdfReaderProps) {
+export function PdfReader({ paper, onNotify, onDownloaded, className }: PdfReaderProps) {
   const latestVersion = useMemo(() => getLatestVersion(paper), [paper]);
   const [selectedVersion, setSelectedVersion] = useState<string>(latestVersion);
   const [source, setSource] = useState<PdfSource>('auto');
@@ -243,6 +244,7 @@ export function PdfReader({ paper, onNotify, className }: PdfReaderProps) {
         version: selectedVersion,
       });
       setLocalStatus(saved);
+      onDownloaded?.(paper);
       onNotify?.(`Downloaded ${paper.id} (${saved.version}) and saved locally.`);
     } catch (err) {
       const message =
@@ -251,7 +253,7 @@ export function PdfReader({ paper, onNotify, className }: PdfReaderProps) {
     } finally {
       setDownloading(false);
     }
-  }, [paper.id, source, selectedVersion, onNotify]);
+  }, [paper, source, selectedVersion, onNotify, onDownloaded]);
 
   const goToPage = useCallback(
     (next: number) => {

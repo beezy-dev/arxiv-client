@@ -34,6 +34,7 @@ export interface PaperDetailDialogProps {
   onSelectCategory: (category: string) => void;
   onClose: () => void;
   onNotify: (message: string) => void;
+  onDownloaded?: (paper: ArxivPaper) => void;
 }
 
 export function PaperDetailDialog({
@@ -44,6 +45,7 @@ export function PaperDetailDialog({
   onSelectCategory,
   onClose,
   onNotify,
+  onDownloaded,
 }: PaperDetailDialogProps) {
   const dialogRef = useRef<HTMLDialogElement | null>(null);
   const [layout, setLayout] = useState<DialogLayoutMode>(initialLayout);
@@ -472,6 +474,7 @@ export function PaperDetailDialog({
                 <PdfReader
                   paper={paper}
                   onNotify={onNotify}
+                  onDownloaded={onDownloaded}
                   className="h-full"
                 />
               </div>

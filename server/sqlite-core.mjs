@@ -497,10 +497,29 @@ export class SqliteCatalogReader {
     const normYm = normalizeYearMonth(query.yearMonth);
     const hasDoi = Boolean(query.hasDoi);
     const hasJournal = Boolean(query.hasJournal);
+    const hasIdsFilter = Array.isArray(query.ids);
+
+    if (hasIdsFilter && query.ids.length === 0) {
+      return {
+        items: [],
+        page,
+        pageSize,
+        total: 0,
+        hasMore: false,
+        mode: 'indexed',
+        partial: false,
+        queryTimeMs: Date.now() - start,
+      };
+    }
 
     const joins = [];
     const where = [];
     const params = [];
+
+    if (hasIdsFilter) {
+      where.push('papers.id IN (SELECT value FROM json_each(?))');
+      params.push(JSON.stringify(query.ids));
+    }
 
     if (ftsMatch) {
       joins.push('INNER JOIN papers_fts ON papers_fts.rowid = papers.rowid');

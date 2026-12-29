@@ -37,6 +37,8 @@ export interface PaperQuery {
   yearMonth?: string;
   hasDoi?: boolean;
   hasJournal?: boolean;
+  downloadedOnly?: boolean;
+  ids?: string[];
   sort?: PaperSortOrder;
   page?: number;
   pageSize?: number;
