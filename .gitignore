@@ -1,0 +1,10 @@
+node_modules/
+dist/
+.arxiv-cache/
+arxiv-metadata-oai-snapshot.json
+*.sqlite
+*.sqlite-wal
+*.sqlite-shm
+*.sqlite.tmp*
+.DS_Store
+*.log

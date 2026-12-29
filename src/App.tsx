@@ -1,0 +1,565 @@
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { IconAlertTriangle, IconSearch } from '@tabler/icons-react';
+import type {
+  ArxivPaper,
+  CategoryCount,
+  IndexStatus,
+  PaginatedPapersResponse,
+  PaperSearchField,
+  PaperSortOrder,
+} from '../server/types.ts';
+import {
+  fetchCategories,
+  fetchPapers,
+  fetchStatus,
+  triggerIndexRebuild,
+} from '@/lib/api';
+import {
+  applyThemePreference,
+  getStoredThemePreference,
+  getSystemColorScheme,
+  subscribeToThemeStorage,
+  type ThemePreference,
+} from '@/lib/theme';
+import { Header, type AppSection } from '@/components/Header';
+import { FilterBar, type ViewMode } from '@/components/FilterBar';
+import { CategorySidebar } from '@/components/CategorySidebar';
+import { PaperCard } from '@/components/PaperCard';
+import { PaperTable } from '@/components/PaperTable';
+import { PaginationBar } from '@/components/PaginationBar';
+import {
+  PaperDetailDialog,
+  type DialogLayoutMode,
+} from '@/components/PaperDetailDialog';
+import { BulkAccessPanel } from '@/components/BulkAccessPanel';
+import { Skeleton } from '@/components/ui/skeleton';
+import { Button } from '@/components/ui/button';
+
+const QUEUE_STORAGE_KEY = 'arxiv-bulk-queue-v1';
+
+function loadSavedQueue(): ArxivPaper[] {
+  try {
+    const raw = localStorage.getItem(QUEUE_STORAGE_KEY);
+    if (!raw) return [];
+    const parsed = JSON.parse(raw);
+    return Array.isArray(parsed) ? (parsed as ArxivPaper[]) : [];
+  } catch {
+    return [];
+  }
+}
+
+export function App() {
+  const [section, setSection] = useState<AppSection>('catalogue');
+  const [theme, setTheme] = useState<ThemePreference>(() =>
+    getStoredThemePreference(),
+  );
+  const [systemScheme, setSystemScheme] = useState<'light' | 'dark'>(() =>
+    getSystemColorScheme(),
+  );
+
+  // Server status & categories
+  const [status, setStatus] = useState<IndexStatus | null>(null);
+  const [categories, setCategories] = useState<CategoryCount[]>([]);
+  const prevModeRef = useRef<IndexStatus['mode'] | null>(null);
+
+  // Query state
+  const [searchText, setSearchText] = useState('');
+  const [debouncedQuery, setDebouncedQuery] = useState('');
+  const [field, setField] = useState<PaperSearchField>('all');
+  const [category, setCategory] = useState('');
+  const [yearMonth, setYearMonth] = useState('');
+  const [hasDoi, setHasDoi] = useState(false);
+  const [hasJournal, setHasJournal] = useState(false);
+  const [sort, setSort] = useState<PaperSortOrder>('newest');
+  const [page, setPage] = useState(1);
+  const [pageSize, setPageSize] = useState(20);
+  const [viewMode, setViewMode] = useState<ViewMode>('cards');
+  const [queryNonce, setQueryNonce] = useState(0);
+
+  // Results state
+  const [results, setResults] = useState<PaginatedPapersResponse | null>(null);
+  const [loading, setLoading] = useState(true);
+  const [error, setError] = useState<string | null>(null);
+
+  // Selected paper for modal + embedded PDF reader
+  const [activePaper, setActivePaper] = useState<ArxivPaper | null>(null);
+  const [dialogLayout, setDialogLayout] = useState<DialogLayoutMode>('split');
+
+  // Bulk GCS download queue
+  const [selectedQueue, setSelectedQueue] = useState<ArxivPaper[]>(() =>
+    loadSavedQueue(),
+  );
+  const selectedIds = useMemo(
+    () => new Set(selectedQueue.map((p) => p.id)),
+    [selectedQueue],
+  );
+
+  // Live polite announcements
+  const [announcement, setAnnouncement] = useState('');
+  const announce = useCallback((message: string) => {
+    setAnnouncement('');
+    window.setTimeout(() => setAnnouncement(message), 20);
+  }, []);
+
+  // Theme sync
+  useEffect(() => {
+    const mq =
+      typeof window.matchMedia === 'function'
+        ? window.matchMedia('(prefers-color-scheme: dark)')
+        : null;
+    if (!mq) return;
+    const onChange = (e: MediaQueryListEvent) =>
+      setSystemScheme(e.matches ? 'dark' : 'light');
+    mq.addEventListener('change', onChange);
+    return () => mq.removeEventListener('change', onChange);
+  }, []);
+
+  useEffect(() => subscribeToThemeStorage(setTheme), []);
+
+  const handleThemeChange = (next: ThemePreference) => {
+    setTheme(next);
+    applyThemePreference(next);
+  };
+
+  // Persist bulk queue
+  useEffect(() => {
+    try {
+      localStorage.setItem(QUEUE_STORAGE_KEY, JSON.stringify(selectedQueue));
+    } catch {
+      // ignore storage errors
+    }
+  }, [selectedQueue]);
+
+  // Debounce search text
+  useEffect(() => {
+    const timer = window.setTimeout(() => {
+      setDebouncedQuery(searchText);
+      setPage(1);
+    }, 220);
+    return () => window.clearTimeout(timer);
+  }, [searchText]);
+
+  // Fetch categories
+  const loadCategories = useCallback(async () => {
+    try {
+      const cats = await fetchCategories(40);
+      setCategories(cats);
+    } catch {
+      // non-fatal
+    }
+  }, []);
+
+  useEffect(() => {
+    void loadCategories();
+  }, [loadCategories]);
+
+  // Poll server index status
+  useEffect(() => {
+    let active = true;
+    let timer: number | undefined;
+
+    const poll = async () => {
+      try {
+        const nextStatus = await fetchStatus();
+        if (!active) return;
+        const prevMode = prevModeRef.current;
+        prevModeRef.current = nextStatus.mode;
+        setStatus(nextStatus);
+
+        if (prevMode && prevMode !== 'indexed' && nextStatus.mode === 'indexed') {
+          void loadCategories();
+          setQueryNonce((n) => n + 1);
+          announce('Local SQLite search index is ready.');
+        }
+
+        if (nextStatus.mode === 'indexing') {
+          timer = window.setTimeout(() => void poll(), 2000);
+        }
+      } catch {
+        // non-fatal
+      }
+    };
+
+    void poll();
+    return () => {
+      active = false;
+      if (timer) window.clearTimeout(timer);
+    };
+  }, [announce, loadCategories]);
+
+  // Fetch papers whenever query params change
+  useEffect(() => {
+    const controller = new AbortController();
+    setLoading(true);
+    setError(null);
+
+    fetchPapers(
+      {
+        q: debouncedQuery || undefined,
+        field,
+        category: category || undefined,
+        yearMonth: yearMonth || undefined,
+        hasDoi,
+        hasJournal,
+        sort,
+        page,
+        pageSize,
+      },
+      controller.signal,
+    )
+      .then((data) => {
+        setResults(data);
+        setLoading(false);
+        const countLabel =
+          data.total !== null
+            ? `${data.total.toLocaleString('en-US')} papers found`
+            : `${data.items.length} papers loaded`;
+        announce(`Catalogue updated: ${countLabel}.`);
+      })
+      .catch((err) => {
+        if (controller.signal.aborted) return;
+        setError(err instanceof Error ? err.message : String(err));
+        setLoading(false);
+      });
+
+    return () => controller.abort();
+  }, [
+    debouncedQuery,
+    field,
+    category,
+    yearMonth,
+    hasDoi,
+    hasJournal,
+    sort,
+    page,
+    pageSize,
+    queryNonce,
+    announce,
+  ]);
+
+  // Document title reflects current section/paper
+  useEffect(() => {
+    if (activePaper) {
+      document.title = `${activePaper.id} | arXiv Catalogue Client`;
+    } else if (section === 'bulk') {
+      document.title = 'Bulk Access (GCS) | arXiv Catalogue Client';
+    } else {
+      document.title = 'arXiv Catalogue Client';
+    }
+  }, [activePaper, section]);
+
+  const toggleSelectPaper = useCallback(
+    (paper: ArxivPaper) => {
+      setSelectedQueue((prev) => {
+        if (prev.some((p) => p.id === paper.id)) {
+          announce(`Removed ${paper.id} from bulk queue`);
+          return prev.filter((p) => p.id !== paper.id);
+        }
+        announce(`Added ${paper.id} to bulk queue`);
+        return [...prev, paper];
+      });
+    },
+    [announce],
+  );
+
+  const handleInspect = useCallback(
+    (paper: ArxivPaper, initialLayout: DialogLayoutMode = 'split') => {
+      setDialogLayout(initialLayout);
+      setActivePaper(paper);
+    },
+    [],
+  );
+
+  const handleSelectCategory = useCallback((code: string) => {
+    setCategory(code);
+    setPage(1);
+    setSection('catalogue');
+  }, []);
+
+  const handleClearAll = () => {
+    setSearchText('');
+    setDebouncedQuery('');
+    setField('all');
+    setCategory('');
+    setYearMonth('');
+    setHasDoi(false);
+    setHasJournal(false);
+    setSort('newest');
+    setPage(1);
+  };
+
+  const handleRebuildIndex = async () => {
+    try {
+      const next = await triggerIndexRebuild();
+      setStatus(next);
+      prevModeRef.current = next.mode;
+      announce('Started rebuilding local SQLite search index.');
+    } catch (err) {
+      announce(err instanceof Error ? err.message : 'Failed to rebuild index');
+    }
+  };
+
+  const hasAnyFilter = Boolean(
+    searchText || category || yearMonth || hasDoi || hasJournal,
+  );
+
+  return (
+    <div className="min-h-screen bg-background text-foreground flex flex-col">
+      <Header
+        activeSection={section}
+        onSelectSection={setSection}
+        selectedCount={selectedQueue.length}
+        status={status}
+        theme={theme}
+        systemScheme={systemScheme}
+        onChangeTheme={handleThemeChange}
+        onRebuildIndex={() => void handleRebuildIndex()}
+      />
+
+      <main
+        id="main-content"
+        className="mx-auto w-full max-w-[1440px] flex-1 px-4 py-5 sm:px-6"
+      >
+        <h1 className="visually-hidden">
+          {section === 'catalogue'
+            ? 'arXiv Metadata Catalogue'
+            : 'Bulk Access via Google Cloud Storage'}
+        </h1>
+
+        {status?.mode === 'indexing' && (
+          <div className="mb-4 rounded-xl border border-info/30 bg-info-soft p-3 text-xs text-info flex flex-wrap items-center justify-between gap-2">
+            <span>
+              Building local SQLite FTS5 index from{' '}
+              <code className="font-mono">{status.filePath}</code> for instant full-text search across all records. You can browse immediately while indexing runs.
+            </span>
+            <span className="font-mono font-semibold">
+              {status.progressPercent}% ({status.indexedCount.toLocaleString('en-US')})
+            </span>
+            <div className="w-full h-1.5 rounded-full bg-surface overflow-hidden">
+              <div
+                className="h-full bg-info transition-all duration-300"
+                style={{ width: `${status.progressPercent}%` }}
+              />
+            </div>
+          </div>
+        )}
+
+        {section === 'catalogue' ? (
+          <div className="grid gap-5 lg:grid-cols-[260px_1fr]">
+            <CategorySidebar
+              categories={categories}
+              selectedCategory={category}
+              onSelectCategory={handleSelectCategory}
+            />
+
+            <div className="min-w-0 space-y-4">
+              <FilterBar
+                searchText={searchText}
+                onSearchTextChange={setSearchText}
+                field={field}
+                onFieldChange={(next) => {
+                  setField(next);
+                  setPage(1);
+                }}
+                yearMonth={yearMonth}
+                onYearMonthChange={(next) => {
+                  setYearMonth(next);
+                  setPage(1);
+                }}
+                hasDoi={hasDoi}
+                onHasDoiChange={(next) => {
+                  setHasDoi(next);
+                  setPage(1);
+                }}
+                hasJournal={hasJournal}
+                onHasJournalChange={(next) => {
+                  setHasJournal(next);
+                  setPage(1);
+                }}
+                sort={sort}
+                onSortChange={(next) => {
+                  setSort(next);
+                  setPage(1);
+                }}
+                viewMode={viewMode}
+                onViewModeChange={setViewMode}
+                activeCategory={category}
+                onClearCategory={() => handleSelectCategory('')}
+                onClearAll={handleClearAll}
+                hasAnyFilter={hasAnyFilter}
+                isIndexed={status?.mode === 'indexed'}
+              />
+
+              {error && (
+                <div
+                  role="alert"
+                  className="flex items-start gap-2.5 rounded-xl border border-destructive/30 bg-destructive-soft p-4 text-sm text-destructive"
+                >
+                  <IconAlertTriangle className="size-5 shrink-0 mt-0.5" aria-hidden="true" />
+                  <div className="space-y-2">
+                    <p className="font-medium">Failed to load papers</p>
+                    <p className="text-xs opacity-90">{error}</p>
+                    <Button
+                      size="sm"
+                      variant="outline"
+                      onClick={() => setQueryNonce((n) => n + 1)}
+                    >
+                      Retry
+                    </Button>
+                  </div>
+                </div>
+              )}
+
+              {loading && !results && (
+                <div className="grid gap-4 md:grid-cols-2">
+                  {Array.from({ length: 6 }).map((_, idx) => (
+                    <div
+                      key={idx}
+                      className="rounded-xl border border-border bg-surface p-4 space-y-3"
+                    >
+                      <Skeleton className="h-4 w-32" />
+                      <Skeleton className="h-5 w-4/5" />
+                      <Skeleton className="h-4 w-2/3" />
+                      <Skeleton className="h-14 w-full" />
+                    </div>
+                  ))}
+                </div>
+              )}
+
+              {!loading && results && results.items.length === 0 && (
+                <div className="rounded-xl border border-dashed border-border-strong bg-surface p-10 text-center space-y-3">
+                  <div className="mx-auto flex size-11 items-center justify-center rounded-full bg-background-subtle text-muted-foreground">
+                    <IconSearch className="size-5" aria-hidden="true" />
+                  </div>
+                  <h2 className="text-base font-semibold text-foreground">
+                    No matching papers found
+                  </h2>
+                  <p className="text-sm text-muted-foreground max-w-md mx-auto">
+                    Try adjusting your search query, field selector, or category filter.
+                    {results.partial
+                      ? ' Indexing is still in progress so only an initial slice was scanned.'
+                      : ''}
+                  </p>
+                  {hasAnyFilter && (
+                    <Button size="sm" variant="secondary" onClick={handleClearAll}>
+                      Clear all filters
+                    </Button>
+                  )}
+                </div>
+              )}
+
+              {results && results.items.length > 0 && (
+                <>
+                  <PaginationBar
+                    page={results.page}
+                    pageSize={results.pageSize}
+                    total={results.total}
+                    hasMore={results.hasMore}
+                    partial={results.partial}
+                    queryTimeMs={results.queryTimeMs}
+                    onPageChange={setPage}
+                    onPageSizeChange={(nextSize) => {
+                      setPageSize(nextSize);
+                      setPage(1);
+                    }}
+                  />
+
+                  {viewMode === 'cards' ? (
+                    <div
+                      className={loading ? 'opacity-65 transition-opacity grid gap-4 xl:grid-cols-2' : 'grid gap-4 xl:grid-cols-2'}
+                    >
+                      {results.items.map((paper) => (
+                        <PaperCard
+                          key={paper.id}
+                          paper={paper}
+                          isSelected={selectedIds.has(paper.id)}
+                          onToggleSelect={toggleSelectPaper}
+                          onInspect={handleInspect}
+                          onSelectCategory={handleSelectCategory}
+                        />
+                      ))}
+                    </div>
+                  ) : (
+                    <div className={loading ? 'opacity-65 transition-opacity' : ''}>
+                      <PaperTable
+                        papers={results.items}
+                        selectedIds={selectedIds}
+                        onToggleSelect={toggleSelectPaper}
+                        onInspect={handleInspect}
+                        onSelectCategory={handleSelectCategory}
+                      />
+                    </div>
+                  )}
+
+                  <PaginationBar
+                    page={results.page}
+                    pageSize={results.pageSize}
+                    total={results.total}
+                    hasMore={results.hasMore}
+                    partial={results.partial}
+                    queryTimeMs={results.queryTimeMs}
+                    onPageChange={(next) => {
+                      setPage(next);
+                      window.scrollTo({ top: 0, behavior: 'smooth' });
+                    }}
+                    onPageSizeChange={(nextSize) => {
+                      setPageSize(nextSize);
+                      setPage(1);
+                    }}
+                  />
+                </>
+              )}
+            </div>
+          </div>
+        ) : (
+          <BulkAccessPanel
+            selectedPapers={selectedQueue}
+            onRemovePaper={(id) => {
+              setSelectedQueue((prev) => prev.filter((p) => p.id !== id));
+              announce(`Removed ${id} from bulk queue`);
+            }}
+            onClearSelection={() => {
+              setSelectedQueue([]);
+              announce('Cleared bulk download queue');
+            }}
+            onNotify={announce}
+          />
+        )}
+      </main>
+
+      <footer className="border-t border-border bg-surface py-4 text-center text-xs text-muted-foreground">
+        Local metadata mirror client for <code className="font-mono">arxiv-metadata-oai-snapshot.json</code> • Bulk dataset hosted at{' '}
+        <a
+          href="https://storage.googleapis.com/arxiv-dataset"
+          target="_blank"
+          rel="noopener noreferrer"
+          className="text-primary hover:underline"
+        >
+          gs://arxiv-dataset
+        </a>
+      </footer>
+
+      <PaperDetailDialog
+        paper={activePaper}
+        initialLayout={dialogLayout}
+        isSelected={activePaper ? selectedIds.has(activePaper.id) : false}
+        onToggleSelect={toggleSelectPaper}
+        onSelectCategory={handleSelectCategory}
+        onClose={() => setActivePaper(null)}
+        onNotify={announce}
+      />
+
+      {/* Centralized polite live region */}
+      <div
+        role="status"
+        aria-live="polite"
+        aria-atomic="true"
+        className="visually-hidden"
+      >
+        {announcement}
+      </div>
+    </div>
+  );
+}
+
+export default App;

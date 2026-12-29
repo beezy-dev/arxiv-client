@@ -1,0 +1,259 @@
+@import "tailwindcss";
+@import "katex/dist/katex.min.css";
+
+:root {
+  color-scheme: light dark;
+
+  &:has(> head > meta[name="color-scheme"][content="dark"]) {
+    color-scheme: dark;
+  }
+  &:has(> head > meta[name="color-scheme"][content="light"]) {
+    color-scheme: light;
+  }
+
+  --bg: light-dark(#faf9f7, #0d1016);
+  --bg-subtle: light-dark(#f2f0ec, #141923);
+  --surface: light-dark(#ffffff, #171d29);
+  --surface-hover: light-dark(#f7f5f2, #1e2635);
+  --fg: light-dark(#18181b, #f1f5f9);
+  --fg-muted: light-dark(#52525b, #9aa5b5);
+  --border: light-dark(#e4e2dc, #293244);
+  --border-strong: light-dark(#cbc7be, #3a465e);
+  --accent: light-dark(#9e1b32, #e05a6d);
+  --accent-fg: light-dark(#ffffff, #0d1016);
+  --accent-soft: light-dark(#f9eaed, #351821);
+  --info: light-dark(#1d4ed8, #60a5fa);
+  --info-soft: light-dark(#eff6ff, #172554);
+  --success: light-dark(#15803d, #4ade80);
+  --success-soft: light-dark(#f0fdf4, #143322);
+  --warning: light-dark(#b45309, #fbbf24);
+  --warning-soft: light-dark(#fffbeb, #3b2608);
+  --danger: light-dark(#b91c1c, #f87171);
+  --danger-soft: light-dark(#fef2f2, #3b1214);
+  --ring: light-dark(#9e1b32, #f47284);
+  --radius: 0.625rem;
+}
+
+@theme inline {
+  --color-background: var(--bg);
+  --color-background-subtle: var(--bg-subtle);
+  --color-surface: var(--surface);
+  --color-surface-hover: var(--surface-hover);
+  --color-foreground: var(--fg);
+  --color-muted-foreground: var(--fg-muted);
+  --color-border: var(--border);
+  --color-border-strong: var(--border-strong);
+  --color-primary: var(--accent);
+  --color-primary-foreground: var(--accent-fg);
+  --color-primary-soft: var(--accent-soft);
+  --color-info: var(--info);
+  --color-info-soft: var(--info-soft);
+  --color-success: var(--success);
+  --color-success-soft: var(--success-soft);
+  --color-warning: var(--warning);
+  --color-warning-soft: var(--warning-soft);
+  --color-destructive: var(--danger);
+  --color-destructive-soft: var(--danger-soft);
+  --color-ring: var(--ring);
+  --font-sans: ui-sans-serif, system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+  --font-serif: ui-serif, Georgia, Cambria, "Times New Roman", Times, serif;
+  --font-mono: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, "Liberation Mono", monospace;
+}
+
+*,
+*::before,
+*::after {
+  border-color: var(--border);
+}
+
+html,
+body {
+  background-color: var(--bg);
+  color: var(--fg);
+  font-family: var(--font-sans);
+  -webkit-font-smoothing: antialiased;
+}
+
+:where(a:any-link, button, input, select, textarea, [tabindex="0"]):focus-visible {
+  outline: 2px solid var(--ring);
+  outline-offset: 2px;
+}
+
+.visually-hidden:where(:not(:focus-within, :active)) {
+  position: absolute !important;
+  clip-path: inset(50%) !important;
+  overflow: hidden !important;
+  width: 1px !important;
+  height: 1px !important;
+  margin: -1px !important;
+  padding: 0 !important;
+  border: 0 !important;
+  white-space: nowrap !important;
+}
+
+dialog:modal {
+  overscroll-behavior: contain;
+  margin: auto;
+  padding: 0;
+  border: 1px solid var(--border-strong);
+  border-radius: 0.75rem;
+  background-color: var(--surface);
+  color: var(--fg);
+  box-shadow: 0 25px 50px -12px rgb(0 0 0 / 0.45);
+}
+
+dialog::backdrop {
+  overflow: hidden;
+  overscroll-behavior: contain;
+  background-color: rgb(9 12 18 / 0.62);
+  backdrop-filter: blur(4px);
+}
+
+/* Responsive data table following modern sticky + @container card stacking */
+.table-wrapper {
+  overflow: auto;
+  max-inline-size: 100%;
+  max-block-size: min(76vh, 900px);
+  container-type: inline-size;
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  background-color: var(--surface);
+}
+
+.arxiv-table {
+  inline-size: 100%;
+  border-collapse: separate;
+  border-spacing: 0;
+  font-size: 0.875rem;
+  --label-1: "Select";
+  --label-2: "arXiv ID";
+  --label-3: "Title & Authors";
+  --label-4: "Categories";
+  --label-5: "Published";
+  --label-6: "Actions";
+}
+
+.arxiv-table thead {
+  position: sticky;
+  inset-block-start: 0;
+  z-index: 2;
+  background-color: var(--bg-subtle);
+}
+
+.arxiv-table thead th {
+  border-bottom: 1px solid var(--border-strong);
+  text-align: left;
+  font-weight: 600;
+  color: var(--fg-muted);
+  padding: 0.65rem 0.75rem;
+  white-space: nowrap;
+}
+
+.arxiv-table tbody th,
+.arxiv-table tbody td {
+  border-bottom: 1px solid var(--border);
+  padding: 0.75rem;
+  vertical-align: top;
+}
+
+.arxiv-table tbody th[scope="row"] {
+  position: sticky;
+  inset-inline-start: 0;
+  z-index: 1;
+  background-color: var(--surface);
+  font-weight: 600;
+  white-space: nowrap;
+}
+
+.arxiv-table tbody tr:hover td,
+.arxiv-table tbody tr:hover th[scope="row"] {
+  background-color: var(--surface-hover);
+}
+
+@container (width < 680px) {
+  .arxiv-table,
+  .arxiv-table thead,
+  .arxiv-table tbody,
+  .arxiv-table tr,
+  .arxiv-table th,
+  .arxiv-table td {
+    display: block;
+  }
+
+  .arxiv-table thead {
+    display: none;
+  }
+
+  .arxiv-table tbody tr {
+    margin: 0.75rem;
+    border: 1px solid var(--border);
+    border-radius: var(--radius);
+    background-color: var(--surface);
+    overflow: hidden;
+  }
+
+  .arxiv-table tbody th[scope="row"] {
+    position: sticky;
+    inset-block-start: 0;
+    z-index: 2;
+    background-color: var(--bg-subtle);
+    border-bottom: 1px solid var(--border);
+  }
+
+  .arxiv-table tbody td {
+    border-bottom: 1px solid var(--border);
+  }
+
+  .arxiv-table tbody td:last-child {
+    border-bottom: none;
+  }
+
+  .arxiv-table tbody td:nth-child(1)::before {
+    content: var(--label-1) ": ";
+    font-weight: 600;
+    color: var(--fg-muted);
+    margin-right: 0.5rem;
+  }
+
+  .arxiv-table tbody td:nth-child(3)::before {
+    content: var(--label-3) ": ";
+    display: block;
+    font-size: 0.75rem;
+    font-weight: 600;
+    color: var(--fg-muted);
+    margin-bottom: 0.25rem;
+  }
+
+  .arxiv-table tbody td:nth-child(4)::before {
+    content: var(--label-4) ": ";
+    display: block;
+    font-size: 0.75rem;
+    font-weight: 600;
+    color: var(--fg-muted);
+    margin-bottom: 0.25rem;
+  }
+
+  .arxiv-table tbody td:nth-child(5)::before {
+    content: var(--label-5) ": ";
+    font-weight: 600;
+    color: var(--fg-muted);
+  }
+
+  .arxiv-table tbody td:nth-child(6)::before {
+    content: var(--label-6) ": ";
+    display: block;
+    font-size: 0.75rem;
+    font-weight: 600;
+    color: var(--fg-muted);
+    margin-bottom: 0.25rem;
+  }
+}
+
+.katex {
+  font-size: 1.02em;
+}
+.katex-display {
+  margin: 0.6rem 0;
+  overflow-x: auto;
+  overflow-y: hidden;
+}
