@@ -1,5 +1,7 @@
 node_modules/
 dist/
+dist-bin/
+server/embedded-assets.generated.ts
 .arxiv-cache/
 arxiv-metadata-oai-snapshot.json
 *.sqlite

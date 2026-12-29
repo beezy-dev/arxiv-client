@@ -126,7 +126,11 @@ arxiv-client/
 │   ├── catalog-service.ts             # Coordinates streaming mode, worker & indexed reader
 │   ├── pdf-proxy.ts                   # ID validation, local PDF store & on-demand fetcher
 │   ├── vite-arxiv-plugin.ts           # Vite dev/preview API middleware
+│   ├── standalone-handler.ts          # Runtime-agnostic fetch handler & CLI parser
+│   ├── bun-entry.ts                   # Standalone Bun executable entrypoint
 │   └── __tests__/                     # Server unit tests (Node environment)
+├── scripts/
+│   └── generate-embedded-assets.mjs   # Generates static Bun file-import manifest from dist/
 ├── src/
 │   ├── components/
 │   │   ├── ui/                        # shadcn/ui-style Radix primitives
@@ -200,6 +204,31 @@ npm run preview
 ```
 
 > `npm run preview` attaches the same `/api/*` Vite middleware as `npm run dev`, so the production build runs locally with full catalogue, indexing, and local PDF functionality.
+
+### Standalone Single-File Executable (Bun)
+Build a self-contained binary with all frontend assets (JS, CSS, KaTeX fonts, PDF.js worker) embedded directly inside the executable—no Node.js, npm, or Vite required to run it:
+
+```bash
+# Build dist/, generate embedded assets manifest, and compile binary
+npm run build:standalone
+
+# Run the standalone executable (binds an ephemeral localhost port and opens your browser)
+./dist-bin/arxiv-client
+```
+
+Options:
+```bash
+./dist-bin/arxiv-client \
+  --metadata ./arxiv-metadata-oai-snapshot.json \
+  --cache-dir ./.arxiv-cache \
+  --pdf-dir ./a_local_directory \
+  --port 4173 \
+  --app          # Launch Chrome/Chromium/Edge in app-window mode
+  --no-open      # Do not auto-open browser
+  --no-index     # Streaming only (skip background SQLite FTS5 indexing)
+```
+
+In standalone mode, the server uses Bun's built-in `bun:sqlite` with cooperative in-process indexing (yielding between batches so queries remain responsive) and falls back automatically to checking the executable's directory for `arxiv-metadata-oai-snapshot.json` if not found in the current working directory.
 
 ---
 

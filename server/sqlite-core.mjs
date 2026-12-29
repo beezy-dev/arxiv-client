@@ -7,8 +7,21 @@ import {
   statSync,
 } from 'node:fs';
 import { open } from 'node:fs/promises';
+import { createRequire } from 'node:module';
 import { dirname } from 'node:path';
-import { DatabaseSync } from 'node:sqlite';
+
+const require = createRequire(import.meta.url);
+
+function openSqliteDatabase(dbPath, { readOnly = false } = {}) {
+  if (typeof globalThis.Bun !== 'undefined') {
+    const bunSqliteId = 'bun:' + 'sqlite';
+    const { Database } = require(bunSqliteId);
+    return new Database(dbPath, readOnly ? { readonly: true } : { create: true });
+  }
+  const nodeSqliteId = 'node:' + 'sqlite';
+  const { DatabaseSync } = require(nodeSqliteId);
+  return readOnly ? new DatabaseSync(dbPath, { readOnly: true }) : new DatabaseSync(dbPath);
+}
 
 export const SCHEMA_VERSION = '2';
 
@@ -135,7 +148,7 @@ export function isIndexValid(dbPath, sourcePath) {
   let db = null;
   try {
     const stat = statSync(sourcePath);
-    db = new DatabaseSync(dbPath, { readOnly: true });
+    db = openSqliteDatabase(dbPath, { readOnly: true });
     const rows = db.prepare('SELECT key, value FROM meta').all();
     const meta = new Map(rows.map((r) => [r.key, r.value]));
     return (
@@ -159,6 +172,8 @@ export async function buildSqliteIndex({
   dbPath,
   onProgress,
   batchSize = 10_000,
+  shouldAbort,
+  yieldBetweenBatches = false,
 }) {
   const sourceStat = statSync(sourcePath);
   const totalBytes = sourceStat.size;
@@ -169,7 +184,7 @@ export async function buildSqliteIndex({
   removeIfExists(`${tmpPath}-wal`);
   removeIfExists(`${tmpPath}-shm`);
 
-  const db = new DatabaseSync(tmpPath);
+  const db = openSqliteDatabase(tmpPath);
   try {
     db.exec(`
       PRAGMA journal_mode = WAL;
@@ -297,7 +312,8 @@ export async function buildSqliteIndex({
         lineStartOffset,
         trimLen,
       );
-      if (res.changes > 0) {
+      const inserted = res && typeof res.changes === 'number' ? res.changes > 0 : true;
+      if (inserted) {
         for (const cat of cats) {
           insertCategory.run(cat, rowid);
         }
@@ -347,11 +363,19 @@ export async function buildSqliteIndex({
         newlineIdx = chunk.indexOf(0x0a, searchStart);
       }
 
+      if (shouldAbort && shouldAbort()) {
+        throw new Error('INDEXING_ABORTED');
+      }
+
       if (searchStart < chunk.length) {
         const tail = chunk.subarray(searchStart);
         leftover = leftover.length > 0 ? Buffer.concat([leftover, tail]) : Buffer.from(tail);
         currentOffset += tail.length;
         bytesRead = currentOffset;
+      }
+
+      if (yieldBetweenBatches && batchCount === 0) {
+        await new Promise((resolve) => setTimeout(resolve, 0));
       }
     }
 
@@ -428,7 +452,7 @@ export class SqliteCatalogReader {
   constructor(dbPath, sourcePath) {
     this.dbPath = dbPath;
     this.sourcePath = sourcePath;
-    this.db = new DatabaseSync(dbPath, { readOnly: true });
+    this.db = openSqliteDatabase(dbPath, { readOnly: true });
     this.totalPapers = this.#readTotalCount();
   }
 

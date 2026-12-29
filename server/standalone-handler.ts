@@ -1,0 +1,420 @@
+import { existsSync } from 'node:fs';
+import path from 'node:path';
+import type {
+  PaperQuery,
+  PaperSearchField,
+  PaperSortOrder,
+  PdfSource,
+} from './types.ts';
+import type { CatalogService } from './catalog-service.ts';
+import {
+  downloadAndSavePdf,
+  getLocalPdfStatus,
+  InvalidArxivIdError,
+  readLocalPdfBuffer,
+} from './pdf-proxy.ts';
+
+export interface StandaloneCliOptions {
+  metadataPath: string;
+  cacheDir: string;
+  localPdfDir: string;
+  host: string;
+  port: number;
+  openBrowser: boolean;
+  appMode: boolean;
+  autoIndex: boolean;
+  showHelp: boolean;
+}
+
+const VALID_FIELDS = new Set<PaperSearchField>([
+  'all',
+  'title',
+  'authors',
+  'abstract',
+  'id',
+]);
+const VALID_SORTS = new Set<PaperSortOrder>([
+  'relevance',
+  'newest',
+  'oldest',
+  'id_asc',
+  'id_desc',
+]);
+const VALID_PDF_SOURCES = new Set<PdfSource>(['auto', 'arxiv', 'gcs']);
+
+const MIME_TYPES: Record<string, string> = {
+  '.html': 'text/html; charset=utf-8',
+  '.js': 'text/javascript; charset=utf-8',
+  '.mjs': 'text/javascript; charset=utf-8',
+  '.css': 'text/css; charset=utf-8',
+  '.json': 'application/json; charset=utf-8',
+  '.svg': 'image/svg+xml',
+  '.png': 'image/png',
+  '.jpg': 'image/jpeg',
+  '.jpeg': 'image/jpeg',
+  '.webp': 'image/webp',
+  '.ico': 'image/x-icon',
+  '.woff': 'font/woff',
+  '.woff2': 'font/woff2',
+  '.ttf': 'font/ttf',
+  '.pdf': 'application/pdf',
+  '.map': 'application/json; charset=utf-8',
+  '.txt': 'text/plain; charset=utf-8',
+};
+
+export function getMimeType(urlPath: string): string {
+  const ext = path.posix.extname(urlPath).toLowerCase();
+  return MIME_TYPES[ext] ?? 'application/octet-stream';
+}
+
+export function getHelpText(): string {
+  return [
+    'arXiv Catalogue Client (Standalone)',
+    '',
+    'Usage: arxiv-client [options]',
+    '',
+    'Options:',
+    '  --metadata <path>   Path to arxiv-metadata-oai-snapshot.json',
+    '  --cache-dir <path>  Cache directory for SQLite index and PDFs (default: ./.arxiv-cache)',
+    '  --pdf-dir <path>    Local PDF storage / gsutil mirror directory (default: <cache-dir>/pdfs)',
+    '  --host <host>       Host interface to bind (default: 127.0.0.1)',
+    '  --port <port>       Port to bind (default: 0 for ephemeral free port)',
+    '  --app               Launch Chromium/Chrome/Edge in app window mode',
+    '  --no-open           Do not open a browser automatically',
+    '  --no-index          Disable automatic background SQLite FTS5 indexing',
+    '  -h, --help          Show this help message',
+    '',
+    'Environment variables:',
+    '  ARXIV_METADATA_PATH, ARXIV_CACHE_DIR, ARXIV_PDF_DIR, PORT',
+  ].join('\n');
+}
+
+export function parseCliArgs(
+  argv: string[],
+  options: {
+    cwd?: string;
+    execDir?: string;
+    env?: Record<string, string | undefined>;
+    fileExists?: (candidate: string) => boolean;
+  } = {},
+): StandaloneCliOptions {
+  const cwd = options.cwd ?? process.cwd();
+  const execDir = options.execDir ?? cwd;
+  const env = options.env ?? process.env;
+  const fileExists = options.fileExists ?? existsSync;
+
+  let metadataPath = env.ARXIV_METADATA_PATH;
+  let cacheDir = env.ARXIV_CACHE_DIR;
+  let localPdfDir = env.ARXIV_PDF_DIR;
+  let host = '127.0.0.1';
+  const envPort = env.PORT !== undefined ? Number(env.PORT) : 0;
+  let port = Number.isFinite(envPort) && envPort >= 0 ? Math.floor(envPort) : 0;
+  let openBrowser = true;
+  let appMode = false;
+  let autoIndex = true;
+  let showHelp = false;
+
+  for (let i = 0; i < argv.length; i += 1) {
+    const arg = argv[i];
+    const nextValue = () => {
+      if (i + 1 >= argv.length) {
+        throw new Error(`Missing value for option ${arg}`);
+      }
+      i += 1;
+      return argv[i];
+    };
+
+    if (arg === '-h' || arg === '--help') {
+      showHelp = true;
+    } else if (arg === '--no-open') {
+      openBrowser = false;
+    } else if (arg === '--no-index') {
+      autoIndex = false;
+    } else if (arg === '--app') {
+      appMode = true;
+    } else if (arg === '--metadata') {
+      metadataPath = nextValue();
+    } else if (arg.startsWith('--metadata=')) {
+      metadataPath = arg.slice('--metadata='.length);
+    } else if (arg === '--cache-dir') {
+      cacheDir = nextValue();
+    } else if (arg.startsWith('--cache-dir=')) {
+      cacheDir = arg.slice('--cache-dir='.length);
+    } else if (arg === '--pdf-dir') {
+      localPdfDir = nextValue();
+    } else if (arg.startsWith('--pdf-dir=')) {
+      localPdfDir = arg.slice('--pdf-dir='.length);
+    } else if (arg === '--host') {
+      host = nextValue();
+    } else if (arg.startsWith('--host=')) {
+      host = arg.slice('--host='.length);
+    } else if (arg === '--port') {
+      const parsed = Number(nextValue());
+      if (!Number.isFinite(parsed) || parsed < 0 || parsed > 65535) {
+        throw new Error('Invalid port number');
+      }
+      port = Math.floor(parsed);
+    } else if (arg.startsWith('--port=')) {
+      const parsed = Number(arg.slice('--port='.length));
+      if (!Number.isFinite(parsed) || parsed < 0 || parsed > 65535) {
+        throw new Error('Invalid port number');
+      }
+      port = Math.floor(parsed);
+    }
+  }
+
+  if (!metadataPath) {
+    const cwdCandidate = path.resolve(cwd, 'arxiv-metadata-oai-snapshot.json');
+    const execCandidate = path.resolve(execDir, 'arxiv-metadata-oai-snapshot.json');
+    metadataPath =
+      !fileExists(cwdCandidate) && fileExists(execCandidate)
+        ? execCandidate
+        : cwdCandidate;
+  } else {
+    metadataPath = path.resolve(cwd, metadataPath);
+  }
+
+  const resolvedCacheDir = cacheDir
+    ? path.resolve(cwd, cacheDir)
+    : path.resolve(cwd, '.arxiv-cache');
+  const resolvedPdfDir = localPdfDir
+    ? path.resolve(cwd, localPdfDir)
+    : path.join(resolvedCacheDir, 'pdfs');
+
+  return {
+    metadataPath,
+    cacheDir: resolvedCacheDir,
+    localPdfDir: resolvedPdfDir,
+    host,
+    port,
+    openBrowser,
+    appMode,
+    autoIndex,
+    showHelp,
+  };
+}
+
+export function getBrowserOpenCandidates(
+  url: string,
+  platform: string,
+  appMode: boolean,
+): Array<{ cmd: string; args: string[] }> {
+  const candidates: Array<{ cmd: string; args: string[] }> = [];
+  if (appMode) {
+    if (platform === 'darwin') {
+      candidates.push(
+        {
+          cmd: 'open',
+          args: ['-na', 'Google Chrome', '--args', `--app=${url}`],
+        },
+        {
+          cmd: 'open',
+          args: ['-na', 'Microsoft Edge', '--args', `--app=${url}`],
+        },
+      );
+    } else if (platform === 'win32') {
+      candidates.push(
+        { cmd: 'chrome', args: [`--app=${url}`] },
+        { cmd: 'msedge', args: [`--app=${url}`] },
+      );
+    } else {
+      candidates.push(
+        { cmd: 'google-chrome', args: [`--app=${url}`] },
+        { cmd: 'chromium', args: [`--app=${url}`] },
+        { cmd: 'chromium-browser', args: [`--app=${url}`] },
+        { cmd: 'microsoft-edge', args: [`--app=${url}`] },
+      );
+    }
+  }
+
+  if (platform === 'darwin') {
+    candidates.push({ cmd: 'open', args: [url] });
+  } else if (platform === 'win32') {
+    candidates.push({ cmd: 'cmd', args: ['/c', 'start', '', url] });
+  } else {
+    candidates.push({ cmd: 'xdg-open', args: [url] });
+  }
+  return candidates;
+}
+
+function jsonResponse(payload: unknown, status = 200): Response {
+  return new Response(JSON.stringify(payload), {
+    status,
+    headers: {
+      'Content-Type': 'application/json; charset=utf-8',
+      'Cache-Control': 'no-store',
+    },
+  });
+}
+
+function parsePaperQuery(params: URLSearchParams): PaperQuery {
+  const fieldParam = params.get('field') as PaperSearchField | null;
+  const sortParam = params.get('sort') as PaperSortOrder | null;
+  const pageRaw = Number(params.get('page') ?? '1');
+  const pageSizeRaw = Number(params.get('pageSize') ?? '20');
+
+  return {
+    q: params.get('q') ?? undefined,
+    field: fieldParam && VALID_FIELDS.has(fieldParam) ? fieldParam : 'all',
+    category: params.get('category') ?? undefined,
+    yearMonth: params.get('yearMonth') ?? undefined,
+    hasDoi: params.get('hasDoi') === 'true' || params.get('hasDoi') === '1',
+    hasJournal:
+      params.get('hasJournal') === 'true' || params.get('hasJournal') === '1',
+    sort: sortParam && VALID_SORTS.has(sortParam) ? sortParam : undefined,
+    page: Number.isFinite(pageRaw) && pageRaw >= 1 ? Math.floor(pageRaw) : 1,
+    pageSize:
+      Number.isFinite(pageSizeRaw) && pageSizeRaw >= 1
+        ? Math.min(100, Math.floor(pageSizeRaw))
+        : 20,
+  };
+}
+
+export interface StandaloneHandlerDeps {
+  service: CatalogService;
+  localPdfDir: string;
+  assets: Record<string, string>;
+  readAsset: (
+    assetRef: string,
+  ) => Promise<Blob | string | ArrayBuffer | Uint8Array | null>;
+}
+
+export function createStandaloneFetchHandler(
+  deps: StandaloneHandlerDeps,
+): (request: Request) => Promise<Response> {
+  const { service, localPdfDir, assets, readAsset } = deps;
+
+  return async (request: Request): Promise<Response> => {
+    const url = new URL(request.url);
+    const pathname = url.pathname;
+    const method = request.method.toUpperCase();
+
+    if (pathname.startsWith('/api/')) {
+      try {
+        if (method === 'GET' && pathname === '/api/status') {
+          return jsonResponse(service.getStatus(), 200);
+        }
+
+        if (method === 'GET' && pathname === '/api/categories') {
+          const limitRaw = Number(url.searchParams.get('limit') ?? '50');
+          const limit = Number.isFinite(limitRaw)
+            ? Math.min(200, Math.max(1, Math.floor(limitRaw)))
+            : 50;
+          return jsonResponse({ categories: service.getCategories(limit) }, 200);
+        }
+
+        if (method === 'GET' && pathname === '/api/papers') {
+          const query = parsePaperQuery(url.searchParams);
+          const result = await service.queryPapers(query);
+          return jsonResponse(result, 200);
+        }
+
+        if (method === 'GET' && pathname.startsWith('/api/papers/')) {
+          const id = decodeURIComponent(pathname.slice('/api/papers/'.length));
+          const paper = await service.getPaperById(id);
+          if (!paper) {
+            return jsonResponse({ error: `Paper not found: ${id}` }, 404);
+          }
+          return jsonResponse(paper, 200);
+        }
+
+        if (method === 'GET' && pathname.startsWith('/api/pdf-status/')) {
+          const id = decodeURIComponent(
+            pathname.slice('/api/pdf-status/'.length),
+          );
+          const version = url.searchParams.get('version') ?? undefined;
+          return jsonResponse(getLocalPdfStatus(id, localPdfDir, version), 200);
+        }
+
+        if (method === 'POST' && pathname.startsWith('/api/pdf-download/')) {
+          const id = decodeURIComponent(
+            pathname.slice('/api/pdf-download/'.length),
+          );
+          const sourceParam = url.searchParams.get('source') as PdfSource | null;
+          const source =
+            sourceParam && VALID_PDF_SOURCES.has(sourceParam)
+              ? sourceParam
+              : 'auto';
+          const version = url.searchParams.get('version') ?? undefined;
+          const status = await downloadAndSavePdf(id, {
+            localPdfDir,
+            source,
+            version,
+          });
+          return jsonResponse(status, 200);
+        }
+
+        if (method === 'GET' && pathname.startsWith('/api/pdf/')) {
+          const id = decodeURIComponent(pathname.slice('/api/pdf/'.length));
+          const version = url.searchParams.get('version') ?? undefined;
+          const pdf = await readLocalPdfBuffer(id, localPdfDir, version);
+          if (!pdf) {
+            return jsonResponse(
+              { error: `PDF not downloaded locally for ${id}` },
+              404,
+            );
+          }
+          const safeFileName = `${id.replace(/[^a-zA-Z0-9._-]/g, '_')}${version ? `-${version.replace(/[^a-zA-Z0-9]/g, '')}` : ''}.pdf`;
+          return new Response(Buffer.from(pdf.buffer), {
+            status: 200,
+            headers: {
+              'Content-Type': 'application/pdf',
+              'Content-Disposition': `inline; filename="${safeFileName}"`,
+              'Content-Length': String(pdf.buffer.byteLength),
+              'Cache-Control': 'public, max-age=3600',
+              'X-Arxiv-Pdf-Source': pdf.source,
+            },
+          });
+        }
+
+        if (method === 'POST' && pathname === '/api/index/rebuild') {
+          const status = await service.rebuildIndex();
+          return jsonResponse(status, 202);
+        }
+
+        return jsonResponse({ error: `Unknown API endpoint: ${pathname}` }, 404);
+      } catch (error) {
+        if (error instanceof InvalidArxivIdError) {
+          return jsonResponse({ error: error.message }, 400);
+        }
+        const message = error instanceof Error ? error.message : String(error);
+        const statusCode = pathname.startsWith('/api/pdf-download/') ? 502 : 500;
+        return jsonResponse({ error: message }, statusCode);
+      }
+    }
+
+    if (method !== 'GET' && method !== 'HEAD') {
+      return new Response('Method Not Allowed', { status: 405 });
+    }
+
+    const normalizedPath = pathname === '/' ? '/index.html' : pathname;
+    const directAsset = assets[normalizedPath];
+    const shouldFallbackSpa =
+      !directAsset && !path.posix.extname(normalizedPath) && assets['/index.html'];
+    const servedPath = directAsset ? normalizedPath : shouldFallbackSpa ? '/index.html' : null;
+    const assetRef = directAsset ?? (shouldFallbackSpa ? assets['/index.html'] : undefined);
+
+    if (!servedPath || !assetRef) {
+      return new Response('Not Found', { status: 404 });
+    }
+
+    const body = await readAsset(assetRef);
+    if (body === null) {
+      return new Response('Not Found', { status: 404 });
+    }
+
+    const cacheControl = servedPath.startsWith('/assets/')
+      ? 'public, max-age=31536000, immutable'
+      : 'no-cache';
+
+    return new Response(
+      method === 'HEAD' ? null : (body as Blob | string | ArrayBuffer),
+      {
+      status: 200,
+      headers: {
+        'Content-Type': getMimeType(servedPath),
+        'Cache-Control': cacheControl,
+      },
+    });
+  };
+}

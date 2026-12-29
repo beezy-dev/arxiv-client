@@ -18,6 +18,8 @@ export function buildSqliteIndex(options: {
   dbPath: string;
   onProgress?: (progress: BuildIndexProgress) => void;
   batchSize?: number;
+  shouldAbort?: () => boolean;
+  yieldBetweenBatches?: boolean;
 }): Promise<{ indexedCount: number; totalBytes: number }>;
 
 export class SqliteCatalogReader {

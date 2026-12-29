@@ -12,6 +12,7 @@ import type {
 } from './types.ts';
 import { findPaperByIdInJsonl, scanJsonlPapers } from './jsonl-scanner.ts';
 import {
+  buildSqliteIndex,
   isIndexValid,
   SqliteCatalogReader,
 } from './sqlite-core.mjs';
@@ -38,6 +39,7 @@ export interface CatalogServiceOptions {
   metadataPath: string;
   cacheDir: string;
   autoIndex?: boolean;
+  useWorker?: boolean;
   dbFileName?: string;
 }
 
@@ -46,10 +48,13 @@ export class CatalogService {
   readonly cacheDir: string;
   readonly dbPath: string;
   private readonly autoIndex: boolean;
+  private readonly useWorker: boolean;
   private readonly workerScriptPath: string;
 
   private reader: SqliteCatalogReader | null = null;
   private worker: Worker | null = null;
+  private inProcessTask: Promise<void> | null = null;
+  private abortCurrentIndex = false;
   private mode: CatalogMode = 'streaming';
   private indexedCount = 0;
   private bytesRead = 0;
@@ -68,6 +73,9 @@ export class CatalogService {
 
     const currentDir = path.dirname(fileURLToPath(import.meta.url));
     this.workerScriptPath = path.join(currentDir, 'index-worker.mjs');
+    const isBun = typeof (globalThis as Record<string, unknown>).Bun !== 'undefined';
+    this.useWorker =
+      options.useWorker ?? (!isBun && existsSync(this.workerScriptPath));
 
     this.init();
   }
@@ -110,7 +118,7 @@ export class CatalogService {
   }
 
   startIndexing(): void {
-    if (this.disposed || this.worker) {
+    if (this.disposed || this.worker || this.inProcessTask) {
       return;
     }
     if (!existsSync(this.metadataPath)) {
@@ -122,6 +130,41 @@ export class CatalogService {
     this.indexedCount = 0;
     this.bytesRead = 0;
     this.error = null;
+    this.abortCurrentIndex = false;
+
+    if (!this.useWorker) {
+      const task = buildSqliteIndex({
+        sourcePath: this.metadataPath,
+        dbPath: this.dbPath,
+        yieldBetweenBatches: true,
+        shouldAbort: () => this.disposed || this.abortCurrentIndex,
+        onProgress: (progress) => {
+          if (this.disposed || this.abortCurrentIndex) return;
+          this.indexedCount = progress.indexedCount;
+          this.bytesRead = progress.bytesRead;
+          if (progress.totalBytes > 0) {
+            this.fileSizeBytes = progress.totalBytes;
+          }
+        },
+      })
+        .then(() => {
+          if (!this.disposed && !this.abortCurrentIndex) {
+            this.openReader();
+          }
+        })
+        .catch((err) => {
+          if (this.disposed || this.abortCurrentIndex) return;
+          this.error = err instanceof Error ? err.message : String(err);
+          this.mode = this.reader ? 'indexed' : 'streaming';
+        })
+        .finally(() => {
+          if (this.inProcessTask === task) {
+            this.inProcessTask = null;
+          }
+        });
+      this.inProcessTask = task;
+      return;
+    }
 
     const worker = new Worker(this.workerScriptPath, {
       workerData: {
@@ -168,9 +211,14 @@ export class CatalogService {
   }
 
   async rebuildIndex(): Promise<IndexStatus> {
+    this.abortCurrentIndex = true;
     if (this.worker) {
       await this.worker.terminate();
       this.worker = null;
+    }
+    if (this.inProcessTask) {
+      await this.inProcessTask;
+      this.inProcessTask = null;
     }
     this.reader?.close();
     this.reader = null;
@@ -236,10 +284,15 @@ export class CatalogService {
 
   async dispose(): Promise<void> {
     this.disposed = true;
+    this.abortCurrentIndex = true;
     if (this.worker) {
       const w = this.worker;
       this.worker = null;
       await w.terminate();
+    }
+    if (this.inProcessTask) {
+      await this.inProcessTask;
+      this.inProcessTask = null;
     }
     this.reader?.close();
     this.reader = null;

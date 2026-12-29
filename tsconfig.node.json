@@ -17,5 +17,6 @@
     "noFallthroughCasesInSwitch": true,
     "types": ["node"]
   },
-  "include": ["vite.config.ts", "server"]
+  "include": ["vite.config.ts", "server"],
+  "exclude": ["server/bun-entry.ts", "server/embedded-assets.generated.ts"]
 }
