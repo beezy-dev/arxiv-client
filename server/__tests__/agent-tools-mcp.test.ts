@@ -251,6 +251,7 @@ describe('agent-tools, SKILL.md, and MCP server', () => {
 
     const skill = renderSkillMarkdown();
     expect(skill.startsWith('---\nname: arxiv-client\n')).toBe(true);
+    expect(skill).toContain('passages "resummation" --json');
     for (const tool of AGENT_TOOLS) {
       expect(skill).toContain(tool.name);
     }
@@ -292,5 +293,10 @@ describe('agent-tools, SKILL.md, and MCP server', () => {
       }),
     );
     expect(notifRes.status).toBe(202);
+
+    const badMdRes = await handler(
+      new Request('http://127.0.0.1/api/passages/markdown/..%2Fbad'),
+    );
+    expect(badMdRes.status).toBe(400);
   });
 });

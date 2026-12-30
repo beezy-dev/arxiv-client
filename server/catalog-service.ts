@@ -14,7 +14,7 @@ import type {
   PassageIndexStatus,
   PassageSearchResponse,
 } from './types.ts';
-import { getLatestVersion } from './gcs-utils.ts';
+import { getLatestVersion, isValidArxivId } from './gcs-utils.ts';
 import {
   findPaperByIdInJsonl,
   matchesPaperQuery,
@@ -24,6 +24,7 @@ import { PassageStore, type SearchPassagesOptions } from './passage-store.ts';
 import { PdfIndexer, type IndexPdfOptions } from './pdf-indexer.ts';
 import {
   getLocalPdfStatus,
+  InvalidArxivIdError,
   listDownloadedArxivIds,
   listDownloadedPdfFiles,
 } from './pdf-proxy.ts';
@@ -310,62 +311,98 @@ export class CatalogService {
           ...(merged.excludeDownloaded ? { excludeIds: downloadedList } : {}),
         }
       : merged;
-    let res = this.reader
-      ? await this.reader.queryPapers(effectiveQuery)
-      : await scanJsonlPapers(this.metadataPath, effectiveQuery, {
-          mode: this.mode === 'indexing' ? 'indexing' : 'streaming',
-        });
-
     const rawQ = effectiveQuery.q?.trim();
-    if (rawQ) {
-      if (effectiveQuery.downloadedOnly) {
-        const passageHits = this.passageStore.searchPassages({
-          q: rawQ,
-          catalogueId: 'arxiv',
-          limit: 200,
-        });
-        const matchedIds = Array.from(
-          new Set(passageHits.items.map((p) => p.itemId)),
-        );
-        const existingIds = new Set(res.items.map((p) => p.id));
-        const missingIds = matchedIds.filter((id) => !existingIds.has(id));
-        if (missingIds.length > 0) {
-          const extras: ArxivPaper[] = [];
-          const filterWithoutQ: PaperQuery = { ...effectiveQuery, q: undefined };
-          for (const id of missingIds) {
-            const paper = await this.getPaperById(id);
-            if (paper && matchesPaperQuery(paper, filterWithoutQ)) {
-              extras.push(paper);
-            }
-          }
-          if (extras.length > 0) {
-            const offset =
-              typeof effectiveQuery.offset === 'number' && effectiveQuery.offset >= 0
-                ? Math.floor(effectiveQuery.offset)
-                : (res.page - 1) * res.pageSize;
-            const total = (res.total ?? res.items.length) + extras.length;
-            const mergedItems =
-              offset === 0 ? [...res.items, ...extras].slice(0, res.pageSize) : res.items;
-            res = {
-              ...res,
-              items: mergedItems,
-              total,
-              hasMore: offset + mergedItems.length < total,
-            };
+    let res: PaginatedPapersResponse;
+
+    if (rawQ && effectiveQuery.downloadedOnly) {
+      const pageSize = Math.min(
+        100,
+        Math.max(1, Math.floor(effectiveQuery.pageSize ?? 20)),
+      );
+      const page = Math.max(1, Math.floor(effectiveQuery.page ?? 1));
+      const offset =
+        typeof effectiveQuery.offset === 'number' && effectiveQuery.offset >= 0
+          ? Math.floor(effectiveQuery.offset)
+          : (page - 1) * pageSize;
+
+      const start = Date.now();
+      const allMetaItems: ArxivPaper[] = [];
+      let metaOffset = 0;
+      let lastChunk: PaginatedPapersResponse | null = null;
+      while (metaOffset < 1000) {
+        const chunkQuery: PaperQuery = {
+          ...effectiveQuery,
+          page: 1,
+          offset: metaOffset,
+          pageSize: 100,
+        };
+        const chunk = this.reader
+          ? await this.reader.queryPapers(chunkQuery)
+          : await scanJsonlPapers(this.metadataPath, chunkQuery, {
+              mode: this.mode === 'indexing' ? 'indexing' : 'streaming',
+            });
+        lastChunk = chunk;
+        allMetaItems.push(...chunk.items);
+        if (!chunk.hasMore || chunk.items.length === 0) break;
+        metaOffset += chunk.items.length;
+      }
+
+      const passageHits = this.passageStore.searchPassages({
+        q: rawQ,
+        catalogueId: 'arxiv',
+        limit: 100,
+      });
+      const existingIds = new Set(allMetaItems.map((p) => p.id));
+      const missingIds = Array.from(
+        new Set(passageHits.items.map((p) => p.itemId)),
+      ).filter((id) => !existingIds.has(id));
+
+      const combined = [...allMetaItems];
+      if (missingIds.length > 0) {
+        const filterWithoutQ: PaperQuery = { ...effectiveQuery, q: undefined };
+        for (const id of missingIds) {
+          const paper = await this.getPaperById(id);
+          if (paper && matchesPaperQuery(paper, filterWithoutQ)) {
+            combined.push(paper);
           }
         }
       }
 
-      if (res.items.length > 0) {
-        const matchedPassages = this.passageStore.getPassagesForItems(
-          'arxiv',
-          res.items.map((p) => p.id),
-          rawQ,
-          2,
-        );
-        if (Object.keys(matchedPassages).length > 0) {
-          res = { ...res, matchedPassages };
-        }
+      const total = combined.length;
+      const items = combined.slice(offset, offset + pageSize);
+      res = {
+        items,
+        page,
+        pageSize,
+        total,
+        hasMore: offset + items.length < total,
+        mode:
+          lastChunk?.mode ??
+          (this.reader
+            ? 'indexed'
+            : this.mode === 'indexing'
+              ? 'indexing'
+              : 'streaming'),
+        partial: Boolean(lastChunk?.partial),
+        queryTimeMs: Date.now() - start,
+      };
+    } else {
+      res = this.reader
+        ? await this.reader.queryPapers(effectiveQuery)
+        : await scanJsonlPapers(this.metadataPath, effectiveQuery, {
+            mode: this.mode === 'indexing' ? 'indexing' : 'streaming',
+          });
+    }
+
+    if (rawQ && res.items.length > 0) {
+      const matchedPassages = this.passageStore.getPassagesForItems(
+        'arxiv',
+        res.items.map((p) => p.id),
+        rawQ,
+        2,
+      );
+      if (Object.keys(matchedPassages).length > 0) {
+        res = { ...res, matchedPassages };
       }
     }
 
@@ -405,20 +442,28 @@ export class CatalogService {
     version?: string,
     catalogueId: CatalogueId = 'arxiv',
   ): Promise<DocumentMarkdownResponse | null> {
-    const resolvedVersion = await this.resolveLocalVersion(id, version);
+    const cleanId = id.trim();
+    if (!cleanId || (catalogueId === 'arxiv' && !isValidArxivId(cleanId))) {
+      throw new InvalidArxivIdError(id);
+    }
+    const resolvedVersion = await this.resolveLocalVersion(cleanId, version);
     const existing = this.passageStore.getDocumentMarkdown(
       catalogueId,
-      id,
+      cleanId,
       resolvedVersion,
     );
     if (existing) {
       return existing;
     }
-    if (!getLocalPdfStatus(id, this.localPdfDir, resolvedVersion).downloaded) {
+    if (!getLocalPdfStatus(cleanId, this.localPdfDir, resolvedVersion).downloaded) {
       return null;
     }
-    await this.pdfIndexer.indexPdf(id, resolvedVersion, { catalogueId });
-    return this.passageStore.getDocumentMarkdown(catalogueId, id, resolvedVersion);
+    await this.pdfIndexer.indexPdf(cleanId, resolvedVersion, { catalogueId });
+    return this.passageStore.getDocumentMarkdown(
+      catalogueId,
+      cleanId,
+      resolvedVersion,
+    );
   }
 
   indexLocalPdf(id: string, version?: string, options?: IndexPdfOptions) {

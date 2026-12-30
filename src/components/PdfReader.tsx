@@ -242,9 +242,7 @@ export function PdfReader({
       .then((doc) => {
         markdownCacheRef.current.set(cacheKey, doc);
         setMarkdownDoc(doc);
-        if (numPages === 0 && doc.pageCount > 0) {
-          setNumPages(doc.pageCount);
-        }
+        setNumPages((prev) => (prev === 0 && doc.pageCount > 0 ? doc.pageCount : prev));
         setMarkdownLoading(false);
       })
       .catch((err) => {
@@ -256,7 +254,7 @@ export function PdfReader({
       });
 
     return () => controller.abort();
-  }, [isDownloaded, viewMode, paper.id, selectedVersion, numPages]);
+  }, [isDownloaded, viewMode, paper.id, selectedVersion]);
 
   const needsPdfJs = isDownloaded && viewMode !== 'markdown' && engine === 'pdfjs';
 
@@ -438,6 +436,7 @@ export function PdfReader({
         source,
         version: selectedVersion,
       });
+      markdownCacheRef.current.delete(`${paper.id}::${selectedVersion}`);
       setLocalStatus(saved);
       onDownloaded?.(paper);
       onNotify?.(`Downloaded ${paper.id} (${saved.version}) and saved locally.`);

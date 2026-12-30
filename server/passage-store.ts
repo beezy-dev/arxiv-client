@@ -351,6 +351,8 @@ export class PassageStore {
           indexedAt,
         );
 
+      this.pruneOrphanedChunks();
+
       return {
         catalogueId: input.catalogueId,
         itemId: input.itemId,
@@ -363,6 +365,35 @@ export class PassageStore {
         lowTextPages,
       };
     });
+  }
+
+  private pruneOrphanedChunks(): number {
+    const orphans = this.db
+      .prepare(
+        `SELECT id, text
+         FROM content_chunks
+         WHERE NOT EXISTS (
+           SELECT 1 FROM content_occurrences co WHERE co.chunk_id = content_chunks.id
+         )`,
+      )
+      .all() as Array<{ id: number | bigint; text: string }>;
+
+    if (orphans.length === 0) return 0;
+
+    const deleteFts = this.db.prepare(
+      "INSERT INTO content_chunks_fts(content_chunks_fts, rowid, text) VALUES('delete', ?, ?)",
+    );
+    const deleteChunk = this.db.prepare(
+      'DELETE FROM content_chunks WHERE id = ?',
+    );
+
+    for (const orphan of orphans) {
+      const id = Number(orphan.id);
+      deleteFts.run(id, orphan.text);
+      deleteChunk.run(id);
+    }
+
+    return orphans.length;
   }
 
   getDocumentMarkdown(

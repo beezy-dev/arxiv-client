@@ -4,6 +4,7 @@ import path from 'node:path';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { CatalogService } from '../catalog-service.ts';
 import { parseArxivId } from '../gcs-utils.ts';
+import { InvalidArxivIdError } from '../pdf-proxy.ts';
 
 function buildMultiPagePdf(pages: string[][]): Buffer {
   const objects: string[] = [];
@@ -220,5 +221,53 @@ describe('pdf-indexer and canonical passage store', () => {
     ]);
     expect(queryRes.items.length).toBe(2);
     expect(service.getPassageStatus().indexedFiles).toBe(1);
+  });
+
+  it('paginates merged metadata and PDF body-text hits under downloadedOnly', async () => {
+    // 0704.0001 has "diphoton" in metadata title; 2612.00001 has it only in PDF body
+    writePdf('0704.0001', 'v1', [['Overview of prompt diphoton analysis.']]);
+    writePdf('2612.00001', 'v1', [['Scaling notes also mentioning diphoton baselines.']]);
+    await service.indexLocalPdf('0704.0001', 'v1');
+    await service.indexLocalPdf('2612.00001', 'v1');
+
+    const page1 = await service.queryPapers({
+      q: 'diphoton',
+      downloadedOnly: true,
+      page: 1,
+      pageSize: 1,
+    });
+    expect(page1.total).toBe(2);
+    expect(page1.items.map((p) => p.id)).toEqual(['0704.0001']);
+    expect(page1.hasMore).toBe(true);
+
+    const page2 = await service.queryPapers({
+      q: 'diphoton',
+      downloadedOnly: true,
+      page: 2,
+      pageSize: 1,
+    });
+    expect(page2.total).toBe(2);
+    expect(page2.items.map((p) => p.id)).toEqual(['2612.00001']);
+    expect(page2.hasMore).toBe(false);
+    expect(page2.matchedPassages?.['2612.00001']?.length).toBe(1);
+  });
+
+  it('prunes orphaned chunks and FTS rows when a document version is replaced', async () => {
+    writePdf('0704.0001', 'v1', [['Original obsoletekeywordalpha paragraph text.']]);
+    await service.indexLocalPdf('0704.0001', 'v1', { force: true });
+    expect(service.searchPassages({ q: 'obsoletekeywordalpha' }).total).toBe(1);
+    expect(service.getPassageStatus().totalChunks).toBe(1);
+
+    writePdf('0704.0001', 'v1', [['Completely replaced freshkeywordbeta paragraph text.']]);
+    await service.indexLocalPdf('0704.0001', 'v1', { force: true });
+    expect(service.searchPassages({ q: 'obsoletekeywordalpha' }).total).toBe(0);
+    expect(service.searchPassages({ q: 'freshkeywordbeta' }).total).toBe(1);
+    expect(service.getPassageStatus().totalChunks).toBe(1);
+  });
+
+  it('rejects invalid arXiv IDs in getDocumentMarkdown', async () => {
+    await expect(
+      service.getDocumentMarkdown('../etc/passwd'),
+    ).rejects.toThrow(InvalidArxivIdError);
   });
 });

@@ -8,7 +8,7 @@ export function renderSkillMarkdown(commandName = 'arxiv-client'): string {
   return [
     '---',
     'name: arxiv-client',
-    'description: Search the local arXiv metadata catalogue, inspect paper details, download PDFs on demand, and read local PDF pages over MCP or CLI.',
+    'description: Search the local arXiv metadata catalogue, search indexed PDF passages, inspect paper details, download PDFs on demand, and read local PDF pages over MCP or CLI.',
     '---',
     '',
     '# arXiv Catalogue Client Agent Skill',
@@ -23,6 +23,7 @@ export function renderSkillMarkdown(commandName = 'arxiv-client'): string {
     `${commandName} get 0704.0001`,
     `${commandName} download 0704.0001 --source auto`,
     `${commandName} read 0704.0001 --page 1`,
+    `${commandName} passages "resummation" --json`,
     `${commandName} status --json`,
     '```',
     '',

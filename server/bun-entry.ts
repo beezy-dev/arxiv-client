@@ -184,10 +184,14 @@ async function runCliOrMcp(): Promise<boolean> {
       });
       try {
         const tool = findAgentTool(toolName)!;
-        return await tool.execute(args, {
+        const result = await tool.execute(args, {
           service: localService,
           localPdfDir: baseOpts.localPdfDir,
         });
+        if (toolName === 'download_paper_pdf' && !result.isError) {
+          await localService.waitForPassageIndexer();
+        }
+        return result;
       } finally {
         await localService.dispose();
       }
