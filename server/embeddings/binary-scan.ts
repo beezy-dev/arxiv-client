@@ -151,22 +151,29 @@ export interface FunnelSearchHit {
   hamming: number;
 }
 
+export interface HammingShortlistOptions {
+  queryVector: Float32Array;
+  codesBuffer: Uint8Array;
+  slotCount: number;
+  dims: number;
+  allowedSlots?: Uint8Array;
+  shortlistK?: number;
+}
+
+export interface HammingShortlistHit {
+  slot: number;
+  hamming: number;
+}
+
 /**
- * Two-stage "No Vector DB" retrieval funnel:
- *   1. Flat 1-bit Hamming distance scan across `.codes` honoring `allowedSlots`.
- *   2. Exact fp16 dot-product / cosine rescore over `.vecs` for the top `shortlistK`.
+ * Stage 1 of the two-stage "No Vector DB" retrieval funnel:
+ * flat 1-bit Hamming distance scan over `.codes` honoring `allowedSlots`.
  */
-export function funnelSearch(options: FunnelSearchOptions): FunnelSearchHit[] {
-  const {
-    queryVector,
-    codesBuffer,
-    vecsBuffer,
-    slotCount,
-    dims,
-    allowedSlots,
-  } = options;
-  const topK = Math.max(1, Math.floor(options.topK ?? 20));
-  const shortlistK = Math.max(topK, Math.floor(options.shortlistK ?? 480));
+export function hammingShortlist(
+  options: HammingShortlistOptions,
+): HammingShortlistHit[] {
+  const { queryVector, codesBuffer, slotCount, dims, allowedSlots } = options;
+  const shortlistK = Math.max(1, Math.floor(options.shortlistK ?? 480));
   if (slotCount <= 0 || dims <= 0) return [];
 
   const byteLen = codeByteLength(dims);
@@ -214,7 +221,9 @@ export function funnelSearch(options: FunnelSearchOptions): FunnelSearchHit[] {
 
   for (let slot = 0; slot < slotCount; slot += 1) {
     if (allowedSlots && allowedSlots[slot] === 0) continue;
-    const dist = hammingDistance(qBits, 0, codesBuffer, slot * byteLen, byteLen);
+    const codeOffset = slot * byteLen;
+    if (codeOffset + byteLen > codesBuffer.byteLength) break;
+    const dist = hammingDistance(qBits, 0, codesBuffer, codeOffset, byteLen);
     if (heapSize < cap) {
       heapSlots[heapSize] = slot;
       heapDists[heapSize] = dist;
@@ -227,11 +236,43 @@ export function funnelSearch(options: FunnelSearchOptions): FunnelSearchHit[] {
     }
   }
 
-  const hits: FunnelSearchHit[] = new Array(heapSize);
+  const out: HammingShortlistHit[] = new Array(heapSize);
   for (let i = 0; i < heapSize; i += 1) {
-    const slot = heapSlots[i];
+    out[i] = { slot: heapSlots[i], hamming: heapDists[i] };
+  }
+  return out;
+}
+
+/**
+ * Two-stage "No Vector DB" retrieval funnel:
+ *   1. Flat 1-bit Hamming distance scan across `.codes` honoring `allowedSlots`.
+ *   2. Exact fp16 dot-product / cosine rescore over `.vecs` for the top `shortlistK`.
+ */
+export function funnelSearch(options: FunnelSearchOptions): FunnelSearchHit[] {
+  const {
+    queryVector,
+    codesBuffer,
+    vecsBuffer,
+    slotCount,
+    dims,
+    allowedSlots,
+  } = options;
+  const topK = Math.max(1, Math.floor(options.topK ?? 20));
+  const shortlistK = Math.max(topK, Math.floor(options.shortlistK ?? 480));
+  const shortlist = hammingShortlist({
+    queryVector,
+    codesBuffer,
+    slotCount,
+    dims,
+    allowedSlots,
+    shortlistK,
+  });
+
+  const hits: FunnelSearchHit[] = new Array(shortlist.length);
+  for (let i = 0; i < shortlist.length; i += 1) {
+    const { slot, hamming } = shortlist[i];
     const score = dotProductFloat32WithFp16(queryVector, vecsBuffer, slot * dims, dims);
-    hits[i] = { slot, score, hamming: heapDists[i] };
+    hits[i] = { slot, score, hamming };
   }
 
   hits.sort((a, b) => b.score - a.score || a.hamming - b.hamming);

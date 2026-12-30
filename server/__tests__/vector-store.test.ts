@@ -113,4 +113,44 @@ describe('vector-store (model-isolated .codes/.vecs)', () => {
       other.close();
     }
   });
+
+  it('scores shortlisted vectors positionally from vecs.bin with accurate O(1) stats', () => {
+    const dims = 64;
+    const seeded = (seed: number) => {
+      let s = seed >>> 0;
+      const v = new Float32Array(dims);
+      for (let i = 0; i < dims; i += 1) {
+        s = (s * 1664525 + 1013904223) >>> 0;
+        v[i] = (s / 0xffffffff) * 2 - 1;
+      }
+      return l2Normalize(v);
+    };
+    const store = new VectorStore({
+      cacheDir: tempDir,
+      modelSlug: 'qwen3-embedding-0.6b',
+      dims,
+    });
+    try {
+      const target = seeded(7777);
+      const entries = Array.from({ length: 120 }, (_, i) => ({
+        catalogueId: i % 2 === 0 ? 'arxiv' : 'gutenberg',
+        itemId: `item-${i}`,
+        chunkKey: `k-${i}`,
+        pageNum: (i % 5) + 1,
+        vector: i === 77 ? target : seeded(i + 1),
+      }));
+      store.upsertVectors(entries);
+
+      const stats = store.getStats();
+      expect(stats.activeVectors).toBe(120);
+      expect(stats.codesBytes).toBe(120 * store.codeBytes);
+      expect(stats.vecsBytes).toBe(120 * store.vecBytes);
+
+      const hits = store.search(target, { shortlistK: 16, topK: 5 });
+      expect(hits[0].itemId).toBe('item-77');
+      expect(hits[0].score).toBeGreaterThan(0.999);
+    } finally {
+      store.close();
+    }
+  });
 });

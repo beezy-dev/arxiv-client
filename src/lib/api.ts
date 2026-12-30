@@ -375,6 +375,20 @@ export async function downloadSemanticModel(
   return (await res.json()) as { status: SemanticStatusResponse };
 }
 
+export async function cancelSemanticModelDownload(
+  slug: string,
+): Promise<{ cancelled: boolean }> {
+  const res = await fetch(
+    `/api/semantic/models/${encodeURIComponent(slug)}/cancel`,
+    { method: 'POST' },
+  );
+  if (!res.ok) {
+    const body = (await res.json().catch(() => null)) as { error?: string } | null;
+    throw new Error(body?.error ?? `Failed to cancel download (${res.status})`);
+  }
+  return (await res.json()) as { cancelled: boolean };
+}
+
 export async function updateSemanticSettings(
   patch: Partial<SemanticSettings>,
 ): Promise<{ settings: SemanticSettings; status: SemanticStatusResponse }> {

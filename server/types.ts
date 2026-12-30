@@ -211,6 +211,7 @@ export interface UnifiedLibraryQuery {
   formats?: ItemFormat[];
   language?: string;
   facet?: string;
+  excludeFacets?: string[];
   author?: string;
   title?: string;
   yearMonth?: string;

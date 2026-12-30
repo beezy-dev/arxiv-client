@@ -382,6 +382,10 @@ export function mergeUnifiedQualifiers(
   ];
   const extraFree = [parsed.freeText, f.id].filter(Boolean).join(' ').trim();
 
+  const excludeFacets = Array.from(
+    new Set([...(query.excludeFacets ?? []), ...f.excludeCategories]),
+  );
+
   return {
     ...query,
     q: extraFree || undefined,
@@ -390,6 +394,7 @@ export function mergeUnifiedQualifiers(
     formats: formats.length > 0 ? formats : undefined,
     language: query.language ?? f.language,
     facet: query.facet ?? (f.categories.length > 0 ? f.categories[0] : undefined),
+    excludeFacets: excludeFacets.length > 0 ? excludeFacets : undefined,
     author: authorParts.length > 0 ? authorParts.join(' ') : undefined,
     title: titleParts.length > 0 ? titleParts.join(' ') : undefined,
     yearMonth: query.yearMonth ?? f.yearMonth,

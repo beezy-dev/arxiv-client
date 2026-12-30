@@ -126,6 +126,7 @@ export class ArxivProvider {
     const res = await this.service.queryPapers({
       q: query.q,
       category: query.facet,
+      excludeCategories: query.excludeFacets,
       author: query.author,
       title: query.title,
       yearMonth: query.yearMonth,

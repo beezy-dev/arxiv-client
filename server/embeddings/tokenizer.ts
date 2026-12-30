@@ -193,15 +193,22 @@ export class Tokenizer {
 
   private encodeBpe(text: string): number[] {
     const ids: number[] = [];
-    const chunks = text.match(/\S+|\s+/g) ?? [];
+    const hasNewlineToken = this.vocab.has('Ċ');
+    const chunks = text.match(/[^\S\r\n]+|\r?\n|\S+/g) ?? [];
 
     for (let cIdx = 0; cIdx < chunks.length; cIdx += 1) {
       const chunk = chunks[cIdx];
-      if (/^\s+$/.test(chunk)) {
+      if (chunk === '\n' || chunk === '\r\n') {
+        if (hasNewlineToken) {
+          ids.push(this.vocab.get('Ċ')!);
+        }
+        continue;
+      }
+      if (/^[ \t]+$/.test(chunk)) {
         continue;
       }
       const prefixed =
-        cIdx > 0 && /^\s+$/.test(chunks[cIdx - 1])
+        cIdx > 0 && /^[ \t]+$/.test(chunks[cIdx - 1])
           ? `Ġ${chunk}`
           : chunk;
 
@@ -254,7 +261,8 @@ export class Tokenizer {
       for (let i = 0; i < n; i += 1) {
         if (bestScore[i] === -Infinity) continue;
         let matched = false;
-        for (let j = i + 1; j <= n; j += 1) {
+        const maxEnd = Math.min(n, i + 32);
+        for (let j = i + 1; j <= maxEnd; j += 1) {
           const sub = chars.slice(i, j).join('');
           const id = this.vocab.get(sub);
           if (id !== undefined) {

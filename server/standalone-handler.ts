@@ -612,12 +612,38 @@ export function createStandaloneFetchHandler(
           } catch {
             body = {};
           }
-          const manifest = await hub.semantic.downloadModel(slug, {
+          const wait = url.searchParams.get('wait') === 'true' || url.searchParams.get('wait') === '1';
+          if (wait) {
+            const manifest = await hub.semantic.downloadModel(slug, {
+              format: body.format,
+              acceptNonCommercialLicense: Boolean(body.acceptNonCommercialLicense),
+            });
+            return jsonResponse(
+              { manifest, status: hub.semantic.getStatus() },
+              200,
+            );
+          }
+          const downloadState = hub.semantic.startModelDownload(slug, {
             format: body.format,
             acceptNonCommercialLicense: Boolean(body.acceptNonCommercialLicense),
           });
           return jsonResponse(
-            { manifest, status: hub.semantic.getStatus() },
+            { downloadState, status: hub.semantic.getStatus() },
+            202,
+          );
+        }
+
+        if (
+          method === 'POST' &&
+          pathname.startsWith('/api/semantic/models/') &&
+          pathname.endsWith('/cancel')
+        ) {
+          const slug = decodeURIComponent(
+            pathname.slice('/api/semantic/models/'.length, -'/cancel'.length),
+          );
+          const cancelled = hub.semantic.cancelModelDownload(slug);
+          return jsonResponse(
+            { cancelled, downloadState: hub.semantic.downloader.getDownloadState(slug) },
             200,
           );
         }
@@ -731,6 +757,7 @@ export function createStandaloneFetchHandler(
               q: query.q,
               sources: ['arxiv'],
               facet: query.category,
+              excludeFacets: query.excludeCategories,
               author: query.author,
               title: query.title,
               yearMonth: query.yearMonth,

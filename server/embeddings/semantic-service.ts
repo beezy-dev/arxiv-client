@@ -1,4 +1,4 @@
-import { existsSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
 import path from 'node:path';
 import type { CatalogueId, LibraryItem, PassageStoreLike } from '../types.ts';
 import {
@@ -16,6 +16,7 @@ import {
   type ModelArtifactFormat,
 } from './model-catalog.ts';
 import {
+  LicenseAcknowledgementRequiredError,
   ModelDownloader,
   UnknownModelError,
   type ModelDownloadState,
@@ -110,11 +111,14 @@ export class SemanticService {
   private querySource?: SemanticQuerySource;
   private readonly backendFactory: SemanticBackendFactory;
   private readonly envOverride?: ComputeEnvironmentInfo;
+  private readonly hasCustomBackendFactory: boolean;
 
   private settings: SemanticSettings;
   private readonly stores = new Map<string, VectorStore>();
+  private readonly validatedStores = new Set<string>();
   private activeBackend: EmbeddingBackend | null = null;
   private activeBackendKey: string | null = null;
+  private readonly activeDownloads = new Map<string, Promise<unknown>>();
 
   private indexStatus: SemanticIndexJobStatus = {
     state: 'idle',
@@ -139,6 +143,7 @@ export class SemanticService {
     this.passageStore = options.passageStore;
     this.querySource = options.querySource;
     this.envOverride = options.environment;
+    this.hasCustomBackendFactory = Boolean(options.backendFactory);
     this.settings = this.loadSettings();
 
     this.backendFactory =
@@ -203,6 +208,7 @@ export class SemanticService {
   }
 
   private saveSettings(next: SemanticSettings): void {
+    mkdirSync(this.cacheDir, { recursive: true });
     const tmp = `${this.settingsPath}.tmp-${process.pid}-${Date.now()}`;
     writeFileSync(tmp, JSON.stringify(next, null, 2), 'utf8');
     renameSync(tmp, this.settingsPath);
@@ -240,7 +246,7 @@ export class SemanticService {
     const env = this.getEnvironment();
     const activeInstalled =
       this.downloader.isInstalled(this.settings.activeModelSlug) ||
-      this.backendFactoryHasCustomModel();
+      this.hasCustomBackendFactory;
     const stats = this.hasVectorFiles(this.settings.activeModelSlug, this.settings.activeDims)
       ? this.getStore(this.settings.activeModelSlug, this.settings.activeDims).getStats()
       : null;
@@ -252,11 +258,6 @@ export class SemanticService {
       activeVectorStats: stats,
       indexing: { ...this.indexStatus },
     };
-  }
-
-  private backendFactoryHasCustomModel(): boolean {
-    // When running via injected backendFactory in tests, treat installed manifest OR existing vector store as ready.
-    return false;
   }
 
   listModels(): EmbeddingModelView[] {
@@ -298,6 +299,12 @@ export class SemanticService {
           ? spec.defaultDims
           : this.settings.activeDims;
 
+    const validBackends = new Set(['auto', 'onnx', 'llama-cpp', 'http-openai', 'mlx']);
+    if (patch.preferredBackend !== undefined && !validBackends.has(patch.preferredBackend)) {
+      throw new Error(
+        `Invalid preferredBackend '${String(patch.preferredBackend)}'. Allowed: auto, onnx, llama-cpp, http-openai, mlx`,
+      );
+    }
     const preferredBackend = patch.preferredBackend ?? this.settings.preferredBackend;
     const next: SemanticSettings = {
       activeModelSlug: spec.slug,
@@ -317,6 +324,40 @@ export class SemanticService {
     } = {},
   ) {
     return this.downloader.download(slug, options);
+  }
+
+  startModelDownload(
+    slug: string,
+    options: {
+      format?: ModelArtifactFormat;
+      acceptNonCommercialLicense?: boolean;
+      fetchImpl?: typeof fetch;
+    } = {},
+  ): ModelDownloadState {
+    const spec = getModelSpec(slug);
+    if (!spec) {
+      throw new UnknownModelError(slug);
+    }
+    if (spec.requiresLicenseAck && !options.acceptNonCommercialLicense) {
+      throw new LicenseAcknowledgementRequiredError(spec);
+    }
+    if (this.activeDownloads.has(slug)) {
+      return this.downloader.getDownloadState(slug);
+    }
+    const task = this.downloader
+      .download(slug, options)
+      .catch(() => {
+        // Error state is recorded inside ModelDownloader
+      })
+      .finally(() => {
+        this.activeDownloads.delete(slug);
+      });
+    this.activeDownloads.set(slug, task);
+    return this.downloader.getDownloadState(slug);
+  }
+
+  cancelModelDownload(slug: string): boolean {
+    return this.downloader.cancel(slug);
   }
 
   private async ensureBackend(): Promise<{ backend: EmbeddingBackend; store: VectorStore; spec: EmbeddingModelSpec }> {
@@ -347,16 +388,20 @@ export class SemanticService {
     await this.activeBackend.load();
     const store = this.getStore(spec.slug, dims);
 
-    // Validate probe vector stamp against existing vectors (or initialize stamp on first use)
-    const [probe] = await this.activeBackend.embedBatch([DEFAULT_PROBE_TEXT], 'document');
-    if (store.getStats().hasProbe) {
-      store.validateProbe(probe);
-    } else if (probe) {
-      store.setProbeVector(probe, {
-        pooling: spec.pooling,
-        queryPrefix: spec.queryPrefix,
-        documentPrefix: spec.documentPrefix,
-      });
+    // Cache probe vector validation per (backendKey, storeSlug) so searches don't re-embed the probe
+    const validationKey = `${key}|${store.storeSlug}`;
+    if (!this.validatedStores.has(validationKey)) {
+      const [probe] = await this.activeBackend.embedBatch([DEFAULT_PROBE_TEXT], 'document');
+      if (store.getStats().hasProbe) {
+        store.validateProbe(probe);
+      } else if (probe) {
+        store.setProbeVector(probe, {
+          pooling: spec.pooling,
+          queryPrefix: spec.queryPrefix,
+          documentPrefix: spec.documentPrefix,
+        });
+      }
+      this.validatedStores.add(validationKey);
     }
 
     return { backend: this.activeBackend, store, spec };

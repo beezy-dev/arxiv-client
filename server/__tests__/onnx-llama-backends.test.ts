@@ -1,3 +1,4 @@
+import { EventEmitter } from 'node:events';
 import { describe, expect, it, vi } from 'vitest';
 import { detectComputeEnvironment } from '../embeddings/backend.ts';
 import { LlamaCppBackend } from '../embeddings/llama-cpp-backend.ts';
@@ -150,5 +151,33 @@ describe('cross-platform runtime backends (ONNX + llama.cpp)', () => {
     expect(Math.abs(vecs[0][0] - 1)).toBeLessThan(1e-5);
     expect(Math.abs(vecs[1][1] - 1)).toBeLessThan(1e-5);
     await backend.unload();
+  });
+
+  it('fails fast when spawned llama-server exits immediately on startup', async () => {
+    const spec = getModelSpec('qwen3-embedding-0.6b')!;
+    const mockSpawn = vi.fn(() => {
+      const emitter = new EventEmitter() as unknown as ReturnType<typeof import('node:child_process').spawn>;
+      emitter.kill = vi.fn(() => true);
+      setTimeout(() => {
+        emitter.emit('exit', 1, null);
+      }, 10);
+      return emitter;
+    });
+    const failingFetch = vi.fn(async () => {
+      throw new Error('ECONNREFUSED');
+    });
+
+    const backend = new LlamaCppBackend({
+      model: spec,
+      ggufPath: '/tmp/fake.gguf',
+      device: 'cpu',
+      binaryPath: '/usr/bin/llama-server',
+      spawnImpl: mockSpawn as unknown as typeof import('node:child_process').spawn,
+      fetchImpl: failingFetch as unknown as typeof fetch,
+    });
+
+    const start = Date.now();
+    await expect(backend.load()).rejects.toThrow(/exited prematurely/i);
+    expect(Date.now() - start).toBeLessThan(2000);
   });
 });

@@ -1,9 +1,14 @@
 import {
   appendFileSync,
+  closeSync,
   existsSync,
   mkdirSync,
+  openSync,
   readFileSync,
+  readSync,
   renameSync,
+  rmSync,
+  statSync,
   truncateSync,
   writeFileSync,
 } from 'node:fs';
@@ -16,8 +21,9 @@ import {
 } from '../sqlite-core.mjs';
 import {
   codeByteLength,
+  dotProductFloat32WithFp16,
   encodeFp16Vector,
-  funnelSearch,
+  hammingShortlist,
   quantizeVectorToBits,
 } from './binary-scan.ts';
 import {
@@ -192,8 +198,8 @@ export class VectorStore {
       .get() as { max_slot: number | bigint };
     const committedSlots = Number(maxRow.max_slot) + 1;
 
-    const codesSize = existsSync(this.codesPath) ? readFileSync(this.codesPath).byteLength : 0;
-    const vecsSize = existsSync(this.vecsPath) ? readFileSync(this.vecsPath).byteLength : 0;
+    const codesSize = existsSync(this.codesPath) ? statSync(this.codesPath).size : 0;
+    const vecsSize = existsSync(this.vecsPath) ? statSync(this.vecsPath).size : 0;
     const fileCodesSlots = Math.floor(codesSize / this.codeBytes);
     const fileVecsSlots = Math.floor(vecsSize / this.vecBytes);
 
@@ -270,6 +276,24 @@ export class VectorStore {
     return Boolean(row);
   }
 
+  private beginImmediateWithRetry(): void {
+    const maxRetries = 5;
+    for (let attempt = 0; attempt <= maxRetries; attempt += 1) {
+      try {
+        this.db.exec('BEGIN IMMEDIATE');
+        return;
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err);
+        const isLock = /SQLITE_BUSY|database is locked|SQLITE_LOCKED/i.test(msg);
+        if (!isLock || attempt === maxRetries) throw err;
+        const until = Date.now() + 20 * (attempt + 1);
+        while (Date.now() < until) {
+          // short synchronous spin backoff between SQLITE_BUSY retries
+        }
+      }
+    }
+  }
+
   upsertVectors(entries: VectorEntryInput[]): number {
     if (entries.length === 0) return 0;
 
@@ -280,11 +304,6 @@ export class VectorStore {
         );
       }
     }
-
-    const maxRow = this.db
-      .prepare('SELECT COALESCE(MAX(slot), -1) AS max_slot FROM vector_slots')
-      .get() as { max_slot: number | bigint };
-    let nextSlot = Number(maxRow.max_slot) + 1;
 
     const codesChunk = Buffer.allocUnsafe(entries.length * this.codeBytes);
     const vecsChunk = Buffer.allocUnsafe(entries.length * this.vecBytes);
@@ -298,10 +317,6 @@ export class VectorStore {
       vecsChunk.set(fp16Bytes, i * this.vecBytes);
     }
 
-    // Append binary payloads first; crash recovery truncates uncommitted bytes if DB fails
-    appendFileSync(this.codesPath, codesChunk);
-    appendFileSync(this.vecsPath, vecsChunk);
-
     const nowIso = new Date().toISOString();
     const markSuperseded = this.db.prepare(
       `UPDATE vector_slots SET deleted = 1, updated_at = ?
@@ -313,8 +328,17 @@ export class VectorStore {
        ) VALUES (?, ?, ?, ?, ?, 0, ?)`,
     );
 
-    this.db.exec('BEGIN IMMEDIATE');
+    // Acquire write lock before reading MAX(slot) so concurrent writers cannot collide
+    this.beginImmediateWithRetry();
     try {
+      const maxRow = this.db
+        .prepare('SELECT COALESCE(MAX(slot), -1) AS max_slot FROM vector_slots')
+        .get() as { max_slot: number | bigint };
+      let nextSlot = Number(maxRow.max_slot) + 1;
+
+      appendFileSync(this.codesPath, codesChunk);
+      appendFileSync(this.vecsPath, vecsChunk);
+
       for (const entry of entries) {
         markSuperseded.run(nowIso, entry.catalogueId, entry.itemId, entry.chunkKey);
         insertSlot.run(
@@ -430,6 +454,8 @@ export class VectorStore {
       } catch {
         // ignore
       }
+      rmSync(codesTmp, { force: true });
+      rmSync(vecsTmp, { force: true });
       throw err;
     }
 
@@ -504,26 +530,57 @@ export class VectorStore {
 
     if (allowedCount === 0) return [];
 
-    const codesRaw = readFileSync(this.codesPath);
-    const vecsRaw = readFileSync(this.vecsPath);
-    const codesBuffer = new Uint8Array(codesRaw.buffer, codesRaw.byteOffset, codesRaw.byteLength);
-    // Copy to ensure 2-byte alignment for Uint16Array view
-    const vecsAligned = new Uint8Array(vecsRaw.byteLength);
-    vecsAligned.set(vecsRaw);
-    const vecsBuffer = new Uint16Array(vecsAligned.buffer, 0, Math.floor(vecsAligned.byteLength / 2));
+    const topK = Math.max(1, Math.floor(options.topK ?? 20));
+    const shortlistK = Math.max(topK, Math.floor(options.shortlistK ?? 480));
 
-    const hits = funnelSearch({
+    // Stage 1: Scan compact 1-bit codes in memory
+    const codesRaw = readFileSync(this.codesPath);
+    const codesBuffer = new Uint8Array(codesRaw.buffer, codesRaw.byteOffset, codesRaw.byteLength);
+    const shortlist = hammingShortlist({
       queryVector,
       codesBuffer,
-      vecsBuffer,
       slotCount,
       dims: this.dims,
       allowedSlots,
-      shortlistK: options.shortlistK ?? 480,
-      topK: options.topK ?? 20,
+      shortlistK,
     });
 
-    return hits
+    if (shortlist.length === 0) return [];
+
+    // Stage 2: Positionally read ONLY the shortlisted fp16 vectors from vecs.bin
+    const vecsSize = existsSync(this.vecsPath) ? statSync(this.vecsPath).size : 0;
+    const singleVecBytes = Buffer.allocUnsafe(this.vecBytes);
+    const singleVecAligned = new Uint16Array(this.dims);
+    const singleVecByteView = new Uint8Array(
+      singleVecAligned.buffer,
+      0,
+      this.vecBytes,
+    );
+    const scoredHits: Array<{ slot: number; score: number; hamming: number }> = [];
+
+    const fd = openSync(this.vecsPath, 'r');
+    try {
+      for (const candidate of shortlist) {
+        const offset = candidate.slot * this.vecBytes;
+        if (offset < 0 || offset + this.vecBytes > vecsSize) continue;
+        const bytesRead = readSync(fd, singleVecBytes, 0, this.vecBytes, offset);
+        if (bytesRead < this.vecBytes) continue;
+        singleVecByteView.set(singleVecBytes);
+        const score = dotProductFloat32WithFp16(
+          queryVector,
+          singleVecAligned,
+          0,
+          this.dims,
+        );
+        scoredHits.push({ slot: candidate.slot, score, hamming: candidate.hamming });
+      }
+    } finally {
+      closeSync(fd);
+    }
+
+    scoredHits.sort((a, b) => b.score - a.score || a.hamming - b.hamming);
+    return scoredHits
+      .slice(0, topK)
       .map((h) => {
         const meta = rowBySlot.get(h.slot);
         if (!meta) return null;
@@ -551,8 +608,8 @@ export class VectorStore {
       .get() as { total: number | bigint; active: number | bigint };
     const totalSlots = Number(counts.total);
     const activeVectors = Number(counts.active);
-    const codesBytes = existsSync(this.codesPath) ? readFileSync(this.codesPath).byteLength : 0;
-    const vecsBytes = existsSync(this.vecsPath) ? readFileSync(this.vecsPath).byteLength : 0;
+    const codesBytes = existsSync(this.codesPath) ? statSync(this.codesPath).size : 0;
+    const vecsBytes = existsSync(this.vecsPath) ? statSync(this.vecsPath).size : 0;
     return {
       storeSlug: this.storeSlug,
       modelSlug: this.modelSlug,

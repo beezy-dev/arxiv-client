@@ -11,6 +11,7 @@ import {
 } from '@tabler/icons-react';
 import {
   cancelSemanticIndex,
+  cancelSemanticModelDownload,
   downloadSemanticModel,
   fetchSemanticModels,
   fetchSemanticStatus,
@@ -40,6 +41,7 @@ export function EmbeddingsPanel({ onNotify }: EmbeddingsPanelProps) {
   const [status, setStatus] = useState<SemanticStatusResponse | null>(null);
   const [models, setModels] = useState<EmbeddingModelView[]>([]);
   const [licenseAcks, setLicenseAcks] = useState<Record<string, boolean>>({});
+  const [selectedFormats, setSelectedFormats] = useState<Record<string, 'onnx' | 'gguf'>>({});
   const [busySlug, setBusySlug] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
 
@@ -64,27 +66,58 @@ export function EmbeddingsPanel({ onNotify }: EmbeddingsPanelProps) {
     void refresh();
   }, [refresh]);
 
+  const hasActiveDownload = models.some(
+    (m) => m.downloadState.status === 'downloading' || m.downloadState.status === 'verifying',
+  );
+
   useEffect(() => {
-    if (status?.indexing.state !== 'running' && status?.indexing.state !== 'paused') {
+    const isIndexingActive =
+      status?.indexing.state === 'running' || status?.indexing.state === 'paused';
+    if (!isIndexingActive && !hasActiveDownload) {
       return;
     }
-    const timer = window.setTimeout(() => void refresh(), 1500);
+    const timer = window.setTimeout(() => void refresh(), 1200);
     return () => window.clearTimeout(timer);
-  }, [status?.indexing.state, refresh]);
+  }, [status?.indexing.state, hasActiveDownload, refresh]);
 
   const handleDownload = async (model: EmbeddingModelView) => {
+    const chosenFormat =
+      selectedFormats[model.slug] ?? model.artifacts[0]?.format ?? 'onnx';
     setBusySlug(model.slug);
     setError(null);
     try {
       await downloadSemanticModel(model.slug, {
+        format: chosenFormat,
         acceptNonCommercialLicense: Boolean(licenseAcks[model.slug]),
       });
       await refresh();
-      onNotify(`Downloaded ${model.name}.`);
+      onNotify(`Started downloading ${model.name} (${chosenFormat.toUpperCase()}).`);
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Model download failed.');
     } finally {
       setBusySlug(null);
+    }
+  };
+
+  const handleCancelDownload = async (model: EmbeddingModelView) => {
+    setError(null);
+    try {
+      await cancelSemanticModelDownload(model.slug);
+      await refresh();
+      onNotify(`Cancelled download for ${model.name}.`);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Failed to cancel download.');
+    }
+  };
+
+  const handleDimsChange = async (dims: number) => {
+    setError(null);
+    try {
+      await updateSemanticSettings({ activeDims: dims });
+      await refresh();
+      onNotify(`Embedding dimension set to ${dims}d.`);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Failed to update dimension.');
     }
   };
 
@@ -209,8 +242,13 @@ export function EmbeddingsPanel({ onNotify }: EmbeddingsPanelProps) {
         {models.map((model) => {
           const isActive = status?.settings.activeModelSlug === model.slug;
           const needsAck = model.requiresLicenseAck && !licenseAcks[model.slug] && !model.installed;
-          const primaryArtifact = model.artifacts[0];
-          const downloading = busySlug === model.slug || model.downloadState.status === 'downloading';
+          const chosenFormat = selectedFormats[model.slug] ?? model.artifacts[0]?.format ?? 'onnx';
+          const primaryArtifact =
+            model.artifacts.find((a) => a.format === chosenFormat) ?? model.artifacts[0];
+          const downloading =
+            busySlug === model.slug ||
+            model.downloadState.status === 'downloading' ||
+            model.downloadState.status === 'verifying';
 
           return (
             <Card
@@ -278,7 +316,7 @@ export function EmbeddingsPanel({ onNotify }: EmbeddingsPanelProps) {
                   </div>
                 )}
 
-                {model.downloadState.status === 'downloading' && (
+                {model.downloadState.status === 'downloading' || model.downloadState.status === 'verifying' ? (
                   <div className="space-y-1">
                     <div className="h-1.5 w-full overflow-hidden rounded-full bg-background-subtle">
                       <div
@@ -287,30 +325,79 @@ export function EmbeddingsPanel({ onNotify }: EmbeddingsPanelProps) {
                       />
                     </div>
                     <p className="font-mono text-[10px] text-muted-foreground">
-                      Downloading {model.downloadState.currentFile ?? ''} ({model.downloadState.percent}%)
+                      {model.downloadState.status === 'verifying' ? 'Verifying SHA-256' : 'Downloading'}{' '}
+                      {model.downloadState.currentFile ?? ''} ({model.downloadState.percent}%)
                     </p>
                   </div>
-                )}
+                ) : null}
 
                 <div className="flex flex-wrap items-center gap-2 pt-1">
                   {!model.installed ? (
-                    <Button
-                      size="sm"
-                      disabled={needsAck || downloading}
-                      onClick={() => void handleDownload(model)}
-                    >
-                      {downloading ? (
-                        <IconRefresh className="size-3.5 animate-spin" aria-hidden="true" />
-                      ) : (
-                        <IconDownload className="size-3.5" aria-hidden="true" />
+                    <>
+                      {model.artifacts.length > 1 && !downloading && (
+                        <select
+                          aria-label={`Artifact format for ${model.name}`}
+                          value={chosenFormat}
+                          onChange={(e) =>
+                            setSelectedFormats((prev) => ({
+                              ...prev,
+                              [model.slug]: e.target.value as 'onnx' | 'gguf',
+                            }))
+                          }
+                          className="h-8 rounded-md border border-border-strong bg-surface px-2 font-mono text-[11px] uppercase text-foreground cursor-pointer"
+                        >
+                          {model.artifacts.map((art) => (
+                            <option key={art.format} value={art.format}>
+                              {art.format.toUpperCase()}
+                            </option>
+                          ))}
+                        </select>
                       )}
-                      <span>Download {primaryArtifact?.format.toUpperCase() ?? 'Model'}</span>
-                    </Button>
+                      <Button
+                        size="sm"
+                        disabled={needsAck || downloading}
+                        onClick={() => void handleDownload(model)}
+                      >
+                        {downloading ? (
+                          <IconRefresh className="size-3.5 animate-spin" aria-hidden="true" />
+                        ) : (
+                          <IconDownload className="size-3.5" aria-hidden="true" />
+                        )}
+                        <span>Download {primaryArtifact?.format.toUpperCase() ?? 'Model'}</span>
+                      </Button>
+                      {(model.downloadState.status === 'downloading' ||
+                        model.downloadState.status === 'verifying') && (
+                        <Button
+                          size="sm"
+                          variant="outline"
+                          onClick={() => void handleCancelDownload(model)}
+                          aria-label={`Cancel download for ${model.name}`}
+                        >
+                          <IconSquare className="size-3.5" aria-hidden="true" />
+                          <span>Cancel</span>
+                        </Button>
+                      )}
+                    </>
                   ) : (
                     <Badge variant="success" className="py-1">
                       <IconCheck className="size-3" aria-hidden="true" />
                       <span>Installed ({model.installedFormat?.toUpperCase()})</span>
                     </Badge>
+                  )}
+
+                  {isActive && model.supportedDims.length > 1 && (
+                    <select
+                      aria-label={`Matryoshka dimensions for ${model.name}`}
+                      value={status?.settings.activeDims ?? model.defaultDims}
+                      onChange={(e) => void handleDimsChange(Number(e.target.value))}
+                      className="h-8 rounded-md border border-border-strong bg-surface px-2 font-mono text-[11px] text-foreground cursor-pointer"
+                    >
+                      {model.supportedDims.map((d) => (
+                        <option key={d} value={d}>
+                          {d}d
+                        </option>
+                      ))}
+                    </select>
                   )}
 
                   {!isActive && (

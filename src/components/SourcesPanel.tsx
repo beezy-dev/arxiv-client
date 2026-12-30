@@ -26,9 +26,13 @@ import { Card, CardContent, CardHeader, CardTitle } from '@/components/ui/card';
 import { Input } from '@/components/ui/input';
 import { Tabs, TabsContent, TabsList, TabsTrigger } from '@/components/ui/tabs';
 
+export type SourcesTab = 'personal' | 'gutenberg' | 'arxiv-bulk' | 'embeddings';
+
 export interface SourcesPanelProps {
   catalogues: CatalogueSummary[];
   selectedPapers: ArxivPaper[];
+  activeTab?: SourcesTab;
+  onTabChange?: (tab: SourcesTab) => void;
   onRemovePaper: (id: string) => void;
   onClearSelection: () => void;
   onCataloguesChanged: () => void;
@@ -41,6 +45,8 @@ const GUTENBERG_RSYNC_CMD =
 export function SourcesPanel({
   catalogues,
   selectedPapers,
+  activeTab,
+  onTabChange,
   onRemovePaper,
   onClearSelection,
   onCataloguesChanged,
@@ -140,7 +146,15 @@ export function SourcesPanel({
   };
 
   return (
-    <Tabs defaultValue="personal" className="space-y-4">
+    <Tabs
+      {...(activeTab !== undefined
+        ? {
+            value: activeTab,
+            onValueChange: (v: string) => onTabChange?.(v as SourcesTab),
+          }
+        : { defaultValue: 'personal' })}
+      className="space-y-4"
+    >
       <TabsList aria-label="Source management tabs">
         <TabsTrigger value="personal">Personal Folders</TabsTrigger>
         <TabsTrigger value="gutenberg">Project Gutenberg</TabsTrigger>

@@ -119,9 +119,32 @@ export class LlamaCppBackend implements EmbeddingBackend {
     this.proc = this.spawnImpl(bin, args, { stdio: 'ignore' });
     this.activeBaseUrl = `http://127.0.0.1:${port}`;
 
+    let startupError: Error | null = null;
+    const onSpawnError = (err: Error) => {
+      startupError = new Error(`Failed to spawn llama-server: ${err.message}`);
+    };
+    const onEarlyExit = (code: number | null, exitSignal: NodeJS.Signals | null) => {
+      startupError = new Error(
+        `llama-server exited prematurely during startup (code=${code ?? 'null'}, signal=${exitSignal ?? 'null'}).`,
+      );
+    };
+    this.proc.once('error', onSpawnError);
+    this.proc.once('exit', onEarlyExit);
+
+    const detachListeners = () => {
+      this.proc?.off('error', onSpawnError);
+      this.proc?.off('exit', onEarlyExit);
+    };
+
     const deadline = Date.now() + 15_000;
     while (Date.now() < deadline) {
+      if (startupError) {
+        detachListeners();
+        await this.unload();
+        throw startupError;
+      }
       if (signal?.aborted) {
+        detachListeners();
         await this.unload();
         throw new Error('llama-server startup cancelled.');
       }
@@ -129,13 +152,17 @@ export class LlamaCppBackend implements EmbeddingBackend {
         const res = await this.fetchImpl(`${this.activeBaseUrl}/health`, {
           signal,
         });
-        if (res.ok) return;
+        if (res.ok) {
+          detachListeners();
+          return;
+        }
       } catch {
         // Retry until ready
       }
       await new Promise((r) => setTimeout(r, 150));
     }
 
+    detachListeners();
     await this.unload();
     throw new Error('Timed out waiting for llama-server /health.');
   }

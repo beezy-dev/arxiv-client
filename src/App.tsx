@@ -54,7 +54,7 @@ import {
 } from '@/components/CatalogueRail';
 import { LibraryItemCard } from '@/components/LibraryItemCard';
 import { DocumentReaderDialog } from '@/components/DocumentReaderDialog';
-import { SourcesPanel } from '@/components/SourcesPanel';
+import { SourcesPanel, type SourcesTab } from '@/components/SourcesPanel';
 import { Input } from '@/components/ui/input';
 import { Skeleton } from '@/components/ui/skeleton';
 import { Button } from '@/components/ui/button';
@@ -74,6 +74,7 @@ function loadSavedQueue(): ArxivPaper[] {
 
 export function App() {
   const [section, setSection] = useState<AppSection>('catalogue');
+  const [sourcesTab, setSourcesTab] = useState<SourcesTab>('personal');
   const [theme, setTheme] = useState<ThemePreference>(() =>
     getStoredThemePreference(),
   );
@@ -565,7 +566,14 @@ export function App() {
                   <span>
                     Falling back to keyword search: {results.semanticFallbackReason}
                   </span>
-                  <Button size="sm" variant="outline" onClick={() => setSection('bulk')}>
+                  <Button
+                    size="sm"
+                    variant="outline"
+                    onClick={() => {
+                      setSourcesTab('embeddings');
+                      setSection('bulk');
+                    }}
+                  >
                     Configure Embeddings
                   </Button>
                 </div>
@@ -882,7 +890,14 @@ export function App() {
                   <span>
                     Falling back to keyword search: {unifiedResults.semanticFallbackReason}
                   </span>
-                  <Button size="sm" variant="outline" onClick={() => setSection('bulk')}>
+                  <Button
+                    size="sm"
+                    variant="outline"
+                    onClick={() => {
+                      setSourcesTab('embeddings');
+                      setSection('bulk');
+                    }}
+                  >
                     Configure Embeddings
                   </Button>
                 </div>
@@ -969,6 +984,8 @@ export function App() {
           <SourcesPanel
             catalogues={catalogues}
             selectedPapers={selectedQueue}
+            activeTab={sourcesTab}
+            onTabChange={setSourcesTab}
             onRemovePaper={(id) => {
               setSelectedQueue((prev) => prev.filter((p) => p.id !== id));
               announce(`Removed ${id} from bulk queue`);

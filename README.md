@@ -22,7 +22,8 @@ Built with **Vite**, **React 19**, **TypeScript**, **Tailwind CSS v4**, **shadcn
   - Live **GCS Bucket Explorer** querying `https://storage.googleapis.com/storage/v1/b/arxiv-dataset/o` with folder breadcrumbs, pagination, direct HTTPS downloads, and `gsutil cp` copy buttons.
 - **Multi-catalogue workspace (`Talamasca Library`)**: Switch between **All Catalogues**, **arXiv**, **Project Gutenberg**, and **Personal Library**, with `source:`, `-source:`, `format:`, and `lang:` search qualifiers.
 - **Project Gutenberg & Personal Sources**: Sync `pg_catalog.csv` (or import a local CSV) and download EPUB/plain text books on demand; add local personal folders of PDF, EPUB, Markdown, TXT, and HTML files indexed privately on device with automatic pruning when files are removed.
-- **Agent-native CLI, MCP & SKILL surface**: Shared 9-tool registry (`search_papers`, `get_paper`, `download_paper_pdf`, `read_paper_page`, `search_passages`, `list_catalogues`, `search_library`, `list_categories`, `catalog_status`) exposed identically via standalone `talamasca-library` binary (plus `arxiv-client` alias), stdio MCP, HTTP `POST /mcp`, private `0600` Unix socket (`<cache-dir>/arxiv.sock`), and generated `SKILL.md` (`GET /api/skill`).
+- **Agent-native CLI, MCP & SKILL surface**: Shared 13-tool registry (`search_papers`, `get_paper`, `download_paper_pdf`, `read_paper_page`, `search_passages`, `list_catalogues`, `search_library`, `get_item`, `download_item`, `read_item_section`, `list_categories`, `semantic_status`, `catalog_status`) exposed identically via standalone `talamasca-library` binary (plus `arxiv-client` alias), stdio MCP, HTTP `POST /mcp`, private `0600` Unix socket (`<cache-dir>/arxiv.sock`), and generated `SKILL.md` (`GET /api/skill`).
+- **Cross-platform multi-model semantic engine ("No Vector DB")**: User-selectable **Qwen3-Embedding-0.6B** (`Apache-2.0`, default), **Nomic Embed Text v1.5** (`Apache-2.0`), **Jina Embeddings v3** / **v5.1 Omni Nano** (`CC-BY-NC-4.0`, opt-in with explicit license acknowledgement). Auto-detects Linux CUDA/Vulkan/CPU and macOS CoreML/Metal/CPU via optional ONNX Runtime or `llama.cpp` sidecars. Stores model-isolated 1-bit binary `.codes` + fp16 `.vecs` + `slots.sqlite` keyed by canonical `(catalogue_id, item_id, chunk_key)` with positional fp16 rescoring, probe-vector compatibility checks (`cosine >= 0.999`), crash recovery, progressive Tier 1/2/3 indexing, and hybrid **Keyword / Hybrid (RRF) / Semantic** search.
 - **Accessible Light / Dark / System theming**: Follows OS preference via `<meta name="color-scheme" content="light dark">` with FOUC-free persistence in `localStorage`.
 
 ---
@@ -67,7 +68,7 @@ Browser (React + Vite)
    - Stores only lightweight metadata + pointers + a contentless FTS5 table (`papers_fts`, `tokenize='unicode61 remove_diacritics 2'`) in `.arxiv-cache/arxiv-index.sqlite`, hydrating full JSON records on demand via `fs.promises.open` + `handle.read`.
    - Builds an index on `published_at DESC, id DESC` (derived from `versions[0].created`, falling back to `update_date`) and pre-aggregates `category_counts`.
    - User search terms are double-quoted token-by-token (`sanitizeFtsQuery`) so punctuation in queries like `hep-ph`, `d-wave`, `0704.0001`, or `gr-qc/9801108` never causes FTS5 syntax errors.
-   - Index validity is checked against `source_size`, `source_mtime_ms`, and `SCHEMA_VERSION` (currently `'2'`). Writes happen to a `.tmp` file and atomically rename into place.
+   - Index validity is checked against `source_size`, `source_mtime_ms`, and `SCHEMA_VERSION` (currently `'3'`). Writes happen to a `.tmp` file and atomically rename into place.
 
 ### Local-First On-Demand PDF Pipeline (`server/pdf-proxy.ts`)
 - Every requested ID is validated by `isValidArxivId` (strict regex for modern and legacy formats; rejects `..`, backslashes, null bytes, and arbitrary URLs).
@@ -107,13 +108,19 @@ Served by `server/vite-arxiv-plugin.ts` during both `npm run dev` and `npm run p
 | `POST /api/index/rebuild` | Terminates any running worker and rebuilds the SQLite FTS5 index. |
 | `GET /api/catalogues` | Lists all catalogues (`arxiv`, `gutenberg`, `personal`) with item counts and status. |
 | `GET /api/catalogues/<id>/facets?limit=40` | Returns top facets (arXiv categories, Gutenberg bookshelves, or personal formats). |
-| `GET /api/items?q=...&source=...&format=...&lang=...` | Unified federated search across one or all catalogues with canonical `matchedPassages`. |
+| `GET /api/items?q=...&source=...&format=...&lang=...&searchMode=keyword\|semantic\|hybrid` | Unified federated search across one or all catalogues with canonical `matchedPassages` and optional semantic/hybrid RRF ranking. |
+| `GET /api/semantic/status` | Reports detected compute device (CUDA/CoreML/Metal/Vulkan/CPU), runtime availability, active model/dims, vector counts, and indexing status. |
+| `GET /api/semantic/models` | Lists built-in Qwen3, Nomic, and Jina models with license badges, download states, and per-model vector counts. |
+| `POST /api/semantic/models/<slug>/download` | Starts resumable model download (`202`; pass `?wait=true` to await `200`). Requires `acceptNonCommercialLicense: true` for `CC-BY-NC-4.0` models. |
+| `POST /api/semantic/models/<slug>/cancel` | Cancels an in-flight model download. |
+| `POST /api/semantic/settings` | Switches active model, Matryoshka dimension (`activeDims`), or preferred backend (`auto`, `onnx`, `llama-cpp`). |
+| `POST /api/semantic/index`, `/pause`, `/cancel` | Starts, pauses/resumes, or cancels progressive Tier 1 (`downloaded`), Tier 2 (`slice`), or Tier 3 (`archive`) semantic indexing. |
 | `GET /api/items/<catalogue>/<id>/content?version=...` | Returns extracted Markdown sections/pages for a locally available item (`404` if not downloaded). |
 | `GET /api/items/personal/<id>/raw` | Streams a local personal file inline with strict directory-containment checks. |
 | `POST /api/items/<catalogue>/<id>/download?format=epub\|txt` | Explicit on-demand download for arXiv PDFs or Gutenberg EPUB/TXT books. |
 | `POST /api/gutenberg/sync` | Imports local `{ localCsvPath }` or downloads official `pg_catalog.csv`. |
 | `GET/POST /api/personal/sources`, `DELETE /api/personal/sources/<id>`, `POST /api/personal/scan` | Manage and incrementally scan local personal document folders. |
-| `POST /mcp` | JSON-RPC 2.0 MCP endpoint exposing all 9 agent tools (`202` for notifications). |
+| `POST /mcp` | JSON-RPC 2.0 MCP endpoint exposing all 13 agent tools (`202` for notifications). |
 | `GET /api/skill` | Returns generated `SKILL.md` documentation for AI agents. |
 
 ---
@@ -123,7 +130,7 @@ Served by `server/vite-arxiv-plugin.ts` during both `npm run dev` and `npm run p
 | Variable | Default | Purpose |
 | :--- | :--- | :--- |
 | `ARXIV_METADATA_PATH` | `./arxiv-metadata-oai-snapshot.json` | Path to the local OAI JSONL metadata snapshot. |
-| `ARXIV_CACHE_DIR` | `./.arxiv-cache` | Directory for the SQLite FTS5 index and default downloaded PDFs. |
+| `ARXIV_CACHE_DIR` / `TALAMASCA_CACHE_DIR` | `./.arxiv-cache` | Directory for the SQLite indexes, downloaded PDFs/books, models, and vector stores. |
 | `ARXIV_PDF_DIR` | `<ARXIV_CACHE_DIR>/pdfs` | Local directory for storing and reading downloaded PDFs (also compatible with `gsutil` mirrors). |
 
 ---
@@ -148,7 +155,8 @@ arxiv-client/
 │   ├── chunker.ts                     # FastCDC content-defined chunker & Markdown formatter
 │   ├── passage-store.ts               # Canonical (catalogue_id, item_id) SQLite FTS5 store
 │   ├── pdf-indexer.ts                 # Cooperative async PDF passage indexing queue
-│   ├── agent-tools.ts                 # Unified 7-tool registry & JSON-schema validator
+│   ├── agent-tools.ts                 # Unified 13-tool registry & JSON-schema validator
+│   ├── embeddings/                    # Phase 4 cross-platform semantic engine (.codes/.vecs, RRF, ONNX/llama.cpp)
 │   ├── agent-skill.ts                 # Dynamic SKILL.md renderer
 │   ├── mcp-server.ts                  # JSON-RPC 2.0 MCP handler & stdio transport
 │   ├── cli-client.ts                  # Schema-driven CLI parser, help & HTTP/Unix MCP client
@@ -272,6 +280,7 @@ In standalone mode, the server uses Bun's built-in `bun:sqlite` with cooperative
 ./dist-bin/arxiv-client skill
 
 # Call a running server via HTTP /mcp or Unix socket
+./dist-bin/talamasca-library semantic --json
 ./dist-bin/arxiv-client status --url http://127.0.0.1:4173 --json
 ./dist-bin/arxiv-client status --socket ./.arxiv-cache/arxiv.sock --json
 

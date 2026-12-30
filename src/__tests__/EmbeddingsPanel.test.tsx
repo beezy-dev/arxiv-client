@@ -53,7 +53,10 @@ const MOCK_MODELS = [
     queryPrefix: '',
     documentPrefix: '',
     recommended: true,
-    artifacts: [{ format: 'onnx', totalSizeBytes: 640_000_000, files: [] }],
+    artifacts: [
+      { format: 'onnx', totalSizeBytes: 640_000_000, files: [] },
+      { format: 'gguf', totalSizeBytes: 639_000_000, files: [] },
+    ],
     installed: false,
     installedFormat: null,
     downloadState: {
@@ -164,6 +167,64 @@ describe('EmbeddingsPanel', () => {
     await waitFor(() => {
       expect(fetchSpy).toHaveBeenCalledWith(
         '/api/semantic/index',
+        expect.objectContaining({ method: 'POST' }),
+      );
+    });
+
+    // Artifact format selector (ONNX/GGUF) and active model Matryoshka dims selector
+    const formatSelect = screen.getByLabelText('Artifact format for Qwen3-Embedding-0.6B');
+    await user.selectOptions(formatSelect, 'gguf');
+    expect(screen.getByRole('button', { name: /Download GGUF/i })).toBeInTheDocument();
+
+    const dimsSelect = screen.getByLabelText('Matryoshka dimensions for Qwen3-Embedding-0.6B');
+    await user.selectOptions(dimsSelect, '1024');
+    await waitFor(() => {
+      expect(fetchSpy).toHaveBeenCalledWith(
+        '/api/semantic/settings',
+        expect.objectContaining({
+          method: 'POST',
+          body: JSON.stringify({ activeDims: 1024 }),
+        }),
+      );
+    });
+  });
+
+  it('shows Cancel button while downloading and triggers cancel endpoint', async () => {
+    const downloadingModels = [
+      {
+        ...MOCK_MODELS[0],
+        downloadState: {
+          ...MOCK_MODELS[0].downloadState,
+          status: 'downloading',
+          percent: 42,
+          currentFile: 'model_quantized.onnx',
+        },
+      },
+    ];
+    const fetchSpy = vi.spyOn(globalThis, 'fetch').mockImplementation(async (input) => {
+      const url = String(input);
+      if (url === '/api/semantic/status') {
+        return new Response(JSON.stringify(MOCK_STATUS), { status: 200, headers: { 'content-type': 'application/json' } });
+      }
+      if (url === '/api/semantic/models') {
+        return new Response(JSON.stringify({ models: downloadingModels }), { status: 200, headers: { 'content-type': 'application/json' } });
+      }
+      if (url === '/api/semantic/models/qwen3-embedding-0.6b/cancel') {
+        return new Response(JSON.stringify({ cancelled: true }), { status: 200, headers: { 'content-type': 'application/json' } });
+      }
+      return new Response('{}', { status: 200 });
+    });
+
+    const user = userEvent.setup();
+    render(<EmbeddingsPanel onNotify={vi.fn()} />);
+
+    const cancelBtn = await screen.findByRole('button', {
+      name: /Cancel download for Qwen3-Embedding-0.6B/i,
+    });
+    await user.click(cancelBtn);
+    await waitFor(() => {
+      expect(fetchSpy).toHaveBeenCalledWith(
+        '/api/semantic/models/qwen3-embedding-0.6b/cancel',
         expect.objectContaining({ method: 'POST' }),
       );
     });

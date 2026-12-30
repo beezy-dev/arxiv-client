@@ -1,4 +1,5 @@
 import type {
+  ArxivPaper,
   CatalogueFacet,
   CatalogueId,
   CatalogueSummary,
@@ -160,11 +161,61 @@ export class LibraryHub {
           ) {
             return null;
           }
+          if (
+            query.excludeFacets &&
+            query.excludeFacets.length > 0 &&
+            query.excludeFacets.some((ex) => {
+              const exLower = ex.toLowerCase();
+              return item.tags.some((t) => t.toLowerCase() === exLower);
+            })
+          ) {
+            return null;
+          }
+          if (query.yearMonth?.trim()) {
+            const ym = query.yearMonth.trim();
+            const iso = /^(\d{4})-(\d{2})$/.exec(ym);
+            const yymm = /^(\d{2})(\d{2})$/.exec(ym);
+            let prefix: string | null = null;
+            if (iso) prefix = `${iso[1]}-${iso[2]}`;
+            else if (yymm) {
+              const yyyy = Number(yymm[1]) >= 90 ? `19${yymm[1]}` : `20${yymm[1]}`;
+              prefix = `${yyyy}-${yymm[2]}`;
+            }
+            if (prefix && (!item.publishedDate || !item.publishedDate.startsWith(prefix))) {
+              return null;
+            }
+          }
           if (query.publishedAfter && (!item.publishedDate || item.publishedDate < query.publishedAfter)) {
             return null;
           }
           if (query.publishedBefore && (!item.publishedDate || item.publishedDate > query.publishedBefore)) {
             return null;
+          }
+          if (
+            query.author?.trim() &&
+            !item.authors.toLowerCase().includes(query.author.trim().toLowerCase())
+          ) {
+            return null;
+          }
+          if (
+            query.title?.trim() &&
+            !item.title.toLowerCase().includes(query.title.trim().toLowerCase())
+          ) {
+            return null;
+          }
+          if (query.hasDoi || query.noDoi) {
+            const paper = item.metadata?.paper as ArxivPaper | undefined;
+            const hasDoiVal = Boolean(paper?.doi && paper.doi.trim().length > 0);
+            if (query.hasDoi && !hasDoiVal) return null;
+            if (query.noDoi && hasDoiVal) return null;
+          }
+          if (query.hasJournal || query.noJournal) {
+            const paper = item.metadata?.paper as ArxivPaper | undefined;
+            const hasJournalVal = Boolean(
+              paper?.['journal-ref'] && paper['journal-ref'].trim().length > 0,
+            );
+            if (query.hasJournal && !hasJournalVal) return null;
+            if (query.noJournal && hasJournalVal) return null;
           }
           return item;
         };

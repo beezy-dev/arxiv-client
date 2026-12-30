@@ -77,6 +77,9 @@ export class ModelDownloader {
   }
 
   getModelDir(slug: string): string {
+    if (!/^[a-zA-Z0-9._-]+$/.test(slug) || slug === '.' || slug === '..') {
+      throw new UnknownModelError(slug);
+    }
     return path.join(this.modelsDir, slug);
   }
 
@@ -238,6 +241,16 @@ export class ModelDownloader {
         const appendMode = res.status === 206 && existingBytes > 0;
         if (!appendMode) {
           existingBytes = 0;
+        }
+
+        const contentLenHeader = res.headers.get('content-length');
+        const contentLen = contentLenHeader ? Number.parseInt(contentLenHeader, 10) : Number.NaN;
+        if (Number.isFinite(contentLen) && contentLen > 0) {
+          const actualFileTotal = appendMode ? existingBytes + contentLen : contentLen;
+          const delta = actualFileTotal - file.sizeBytes;
+          if (delta !== 0 && state.totalBytes + delta > 0) {
+            state.totalBytes += delta;
+          }
         }
 
         const writer = createWriteStream(partPath, {

@@ -28,14 +28,15 @@ function deterministicEmbed(text: string, dims: number): Float32Array {
   return l2Normalize(vec);
 }
 
-function makeMockBackendFactory() {
+function makeMockBackendFactory(onEmbed?: (texts: string[], kind: 'query' | 'document') => void) {
   return ({ spec, dims }: { spec: { slug: string; pooling: 'mean' | 'last_token' | 'cls' }; dims: number }): EmbeddingBackend => ({
     id: 'onnx',
     device: 'cpu',
     model: spec as EmbeddingBackend['model'],
     dims,
     async load() {},
-    async embedBatch(texts) {
+    async embedBatch(texts, kind) {
+      onEmbed?.(texts, kind);
       return texts.map((t) => deterministicEmbed(t, dims));
     },
     async unload() {},
@@ -192,5 +193,76 @@ describe('hybrid-ranker and SemanticService end-to-end', () => {
       }),
     );
     expect(unknownRes.status).toBe(404);
+
+    // Invalid preferredBackend / activeDims return 400
+    const badBackend = await handler(
+      new Request('http://127.0.0.1/api/semantic/settings', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ preferredBackend: 'quantum-chip' }),
+      }),
+    );
+    expect(badBackend.status).toBe(400);
+
+    const badDims = await handler(
+      new Request('http://127.0.0.1/api/semantic/settings', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ activeDims: 999 }),
+      }),
+    );
+    expect(badDims.status).toBe(400);
+
+    // Non-blocking download endpoint returns 202 and cancel returns 200
+    const cancelRes = await handler(
+      new Request('http://127.0.0.1/api/semantic/models/nomic-embed-text-v1.5/cancel', {
+        method: 'POST',
+      }),
+    );
+    expect(cancelRes.status).toBe(200);
+  });
+
+  it('caches probe validation across searches and enforces full metadata filters in semantic mode', async () => {
+    let probeCalls = 0;
+    const cacheDir = path.join(tempDir, 'cache-probe');
+    const localService = new CatalogService({
+      metadataPath: path.join(tempDir, 'snapshot.json'),
+      cacheDir,
+      autoIndex: false,
+      useWorker: false,
+    });
+    const semantic = new SemanticService({
+      cacheDir,
+      passageStore: localService.passageStore,
+      backendFactory: makeMockBackendFactory((texts) => {
+        if (texts[0]?.includes('embedding space probe')) probeCalls += 1;
+      }),
+    });
+    const localHub = new LibraryHub({ service: localService, semanticService: semantic });
+    try {
+      localHub.semantic.startIndexing({ tier: 'slice', maxItems: 10 });
+      await localHub.semantic.waitForIndexing();
+      expect(probeCalls).toBe(1);
+
+      // Two consecutive semantic searches must NOT re-embed the probe
+      const s1 = await localHub.queryItems({ q: 'gravity', searchMode: 'semantic' });
+      const s2 = await localHub.queryItems({ q: 'gravity', searchMode: 'semantic' });
+      expect(s1.items.length).toBe(1);
+      expect(s2.items.length).toBe(1);
+      expect(probeCalls).toBe(1);
+
+      // Filter parity in semantic mode
+      expect((await localHub.queryItems({ q: 'gravity', searchMode: 'semantic', author: 'Einstein' })).items.length).toBe(1);
+      expect((await localHub.queryItems({ q: 'gravity', searchMode: 'semantic', author: 'Nobody' })).items.length).toBe(0);
+      expect((await localHub.queryItems({ q: 'gravity', searchMode: 'semantic', title: 'Spacetime' })).items.length).toBe(1);
+      expect((await localHub.queryItems({ q: 'gravity', searchMode: 'semantic', yearMonth: '2007-04' })).items.length).toBe(1);
+      expect((await localHub.queryItems({ q: 'gravity', searchMode: 'semantic', yearMonth: '2020-01' })).items.length).toBe(0);
+      expect((await localHub.queryItems({ q: 'gravity', searchMode: 'semantic', hasDoi: true })).items.length).toBe(0);
+      expect((await localHub.queryItems({ q: 'gravity', searchMode: 'semantic', noDoi: true })).items.length).toBe(1);
+      expect((await localHub.queryItems({ q: 'gravity -cat:gr-qc', searchMode: 'semantic' })).items.length).toBe(0);
+    } finally {
+      await localHub.disposeAsync();
+      await localService.dispose();
+    }
   });
 });

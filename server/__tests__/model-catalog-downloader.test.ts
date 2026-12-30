@@ -12,6 +12,7 @@ import {
 import {
   LicenseAcknowledgementRequiredError,
   ModelDownloader,
+  UnknownModelError,
 } from '../embeddings/model-downloader.ts';
 
 describe('model-catalog and model-downloader', () => {
@@ -77,5 +78,45 @@ describe('model-catalog and model-downloader', () => {
     expect(saved).toBe('PART1-PART2');
     const expectedSha = createHash('sha256').update('PART1-PART2').digest('hex');
     expect(manifest.files[0].sha256).toBe(expectedSha);
+  });
+
+  it('rejects path-traversal slugs, tracks Content-Length, and cancels in-flight downloads', async () => {
+    const downloader = new ModelDownloader(tempDir);
+    expect(() => downloader.getModelDir('../evil')).toThrow(UnknownModelError);
+    expect(() => downloader.getModelDir('a/b')).toThrow(UnknownModelError);
+
+    let observedTotal = 0;
+    const contentLenFetch = vi.fn(async (url: string) => {
+      const payload = url.endsWith('model_quantized.onnx') ? 'ONNXDATA' : '{}';
+      return new Response(payload, {
+        status: 200,
+        headers: { 'content-length': String(Buffer.byteLength(payload)) },
+      });
+    });
+    await downloader.download('nomic-embed-text-v1.5', {
+      format: 'onnx',
+      fetchImpl: contentLenFetch as unknown as typeof fetch,
+      onProgress: (st) => {
+        if (st.status === 'ready') observedTotal = st.totalBytes;
+      },
+    });
+    expect(observedTotal).toBe(10);
+
+    // Cancel an in-flight download cleanly
+    const hangingFetch = vi.fn(
+      (_url: string, init?: RequestInit) =>
+        new Promise<Response>((_resolve, reject) => {
+          init?.signal?.addEventListener('abort', () =>
+            reject(new DOMException('Aborted', 'AbortError')),
+          );
+        }),
+    );
+    const dlPromise = downloader.download('qwen3-embedding-0.6b', {
+      format: 'onnx',
+      fetchImpl: hangingFetch as unknown as typeof fetch,
+    });
+    expect(downloader.cancel('qwen3-embedding-0.6b')).toBe(true);
+    await expect(dlPromise).rejects.toThrow();
+    expect(downloader.getDownloadState('qwen3-embedding-0.6b').status).toBe('cancelled');
   });
 });

@@ -68,5 +68,26 @@ describe('tokenizer (WordPiece, BPE, Unigram)', () => {
     });
     const uniEnc = uni.encode('hello world', 10);
     expect(Array.from(uniEnc.inputIds)).toEqual([1n, 3n, 4n, 2n]);
+
+    // BPE preserves newline tokens as 'Ċ' for instruction-prefixed prompts
+    const bpeNewline = Tokenizer.fromJson({
+      model: {
+        type: 'BPE',
+        vocab: {
+          '<|endoftext|>': 0,
+          'a': 1,
+          'Ċ': 2,
+          'b': 3,
+        },
+        merges: [],
+      },
+    });
+    expect(Array.from(bpeNewline.encode('a\nb', 10).inputIds)).toEqual([1n, 2n, 3n, 0n]);
+
+    // Unigram handles long unbroken strings quickly (bounded inner window)
+    const start = Date.now();
+    const longEnc = uni.encode('x'.repeat(2000), 64);
+    expect(longEnc.inputIds.length).toBeLessThanOrEqual(64);
+    expect(Date.now() - start).toBeLessThan(500);
   });
 });
