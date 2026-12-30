@@ -164,4 +164,25 @@ describe('sqlite-core FTS5 indexer and reader', () => {
     expect(subset.total).toBe(2);
     expect(subset.items.map((p) => p.id)).toEqual(['0704.0001', 'gr-qc/9801108']);
   });
+
+  it('supports multi-category, excludeCategories, published date bounds, author, and offset', async () => {
+    const multiCat = await reader!.queryPapers({ categories: ['cs.LG', 'hep-ph'] });
+    expect(multiCat.items.map((p) => p.id)).toEqual(['2003.01234', '0704.0001']);
+
+    const excluded = await reader!.queryPapers({ excludeCategories: ['hep-ph'] });
+    expect(excluded.items.map((p) => p.id)).toEqual(['2003.01234', 'gr-qc/9801108']);
+
+    const after = await reader!.queryPapers({ publishedAfter: '2007-01-01' });
+    expect(after.items.map((p) => p.id)).toEqual(['2003.01234', '0704.0001']);
+
+    const before = await reader!.queryPapers({ publishedBefore: '2008-01-01' });
+    expect(before.items.map((p) => p.id)).toEqual(['0704.0001', 'gr-qc/9801108']);
+
+    const byAuthor = await reader!.queryPapers({ author: 'Balazs' });
+    expect(byAuthor.items.map((p) => p.id)).toEqual(['0704.0001']);
+
+    const paged = await reader!.queryPapers({ offset: 1, pageSize: 1 });
+    expect(paged.items.map((p) => p.id)).toEqual(['0704.0001']);
+    expect(paged.hasMore).toBe(true);
+  });
 });

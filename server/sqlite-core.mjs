@@ -489,15 +489,50 @@ export class SqliteCatalogReader {
     const start = Date.now();
     const page = Math.max(1, Math.floor(query.page ?? 1));
     const pageSize = Math.min(100, Math.max(1, Math.floor(query.pageSize ?? 20)));
-    const offset = (page - 1) * pageSize;
+    const offset =
+      typeof query.offset === 'number' && Number.isFinite(query.offset) && query.offset >= 0
+        ? Math.floor(query.offset)
+        : (page - 1) * pageSize;
 
     const field = query.field ?? 'all';
-    const ftsMatch = sanitizeFtsQuery(query.q ?? '', field);
-    const category = typeof query.category === 'string' ? query.category.trim() : '';
+    const baseFts = sanitizeFtsQuery(query.q ?? '', field);
+    const authorFts = sanitizeFtsQuery(query.author ?? '', 'authors');
+    const titleFts = sanitizeFtsQuery(query.title ?? '', 'title');
+    const ftsMatch = [baseFts, authorFts, titleFts].filter(Boolean).join(' AND ');
+
+    const categories = Array.from(
+      new Set([
+        ...(Array.isArray(query.categories) ? query.categories : []),
+        ...(typeof query.category === 'string' && query.category.trim()
+          ? [query.category.trim()]
+          : []),
+      ]),
+    ).filter(Boolean);
+    const excludeCategories = Array.from(
+      new Set(Array.isArray(query.excludeCategories) ? query.excludeCategories : []),
+    ).filter(Boolean);
+
     const normYm = normalizeYearMonth(query.yearMonth);
+    const publishedAfter =
+      typeof query.publishedAfter === 'string' && query.publishedAfter.trim()
+        ? query.publishedAfter.trim().length === 10
+          ? `${query.publishedAfter.trim()}T00:00:00.000Z`
+          : query.publishedAfter.trim()
+        : '';
+    const publishedBefore =
+      typeof query.publishedBefore === 'string' && query.publishedBefore.trim()
+        ? query.publishedBefore.trim().length === 10
+          ? `${query.publishedBefore.trim()}T23:59:59.999Z`
+          : query.publishedBefore.trim()
+        : '';
+
     const hasDoi = Boolean(query.hasDoi);
+    const noDoi = Boolean(query.noDoi);
     const hasJournal = Boolean(query.hasJournal);
+    const noJournal = Boolean(query.noJournal);
     const hasIdsFilter = Array.isArray(query.ids);
+    const hasExcludeIdsFilter =
+      Array.isArray(query.excludeIds) && query.excludeIds.length > 0;
 
     if (hasIdsFilter && query.ids.length === 0) {
       return {
@@ -520,26 +555,56 @@ export class SqliteCatalogReader {
       where.push('papers.id IN (SELECT value FROM json_each(?))');
       params.push(JSON.stringify(query.ids));
     }
+    if (hasExcludeIdsFilter) {
+      where.push('papers.id NOT IN (SELECT value FROM json_each(?))');
+      params.push(JSON.stringify(query.excludeIds));
+    }
 
     if (ftsMatch) {
       joins.push('INNER JOIN papers_fts ON papers_fts.rowid = papers.rowid');
       where.push('papers_fts MATCH ?');
       params.push(ftsMatch);
     }
-    if (category) {
-      joins.push('INNER JOIN paper_categories pc ON pc.paper_rowid = papers.rowid');
-      where.push('pc.category = ?');
-      params.push(category);
+    if (categories.length === 1) {
+      where.push(
+        'EXISTS (SELECT 1 FROM paper_categories pc WHERE pc.paper_rowid = papers.rowid AND pc.category = ?)',
+      );
+      params.push(categories[0]);
+    } else if (categories.length > 1) {
+      where.push(
+        'EXISTS (SELECT 1 FROM paper_categories pc WHERE pc.paper_rowid = papers.rowid AND pc.category IN (SELECT value FROM json_each(?)))',
+      );
+      params.push(JSON.stringify(categories));
+    }
+    if (excludeCategories.length > 0) {
+      where.push(
+        'NOT EXISTS (SELECT 1 FROM paper_categories pc_ex WHERE pc_ex.paper_rowid = papers.rowid AND pc_ex.category IN (SELECT value FROM json_each(?)))',
+      );
+      params.push(JSON.stringify(excludeCategories));
     }
     if (normYm.yearMonth || normYm.yymm) {
       where.push('(papers.year_month = ? OR papers.yymm = ?)');
       params.push(normYm.yearMonth ?? '', normYm.yymm ?? '');
     }
+    if (publishedAfter) {
+      where.push('papers.published_at >= ?');
+      params.push(publishedAfter);
+    }
+    if (publishedBefore) {
+      where.push('papers.published_at <= ?');
+      params.push(publishedBefore);
+    }
     if (hasDoi) {
       where.push('papers.has_doi = 1');
     }
+    if (noDoi) {
+      where.push('papers.has_doi = 0');
+    }
     if (hasJournal) {
       where.push('papers.has_journal = 1');
+    }
+    if (noJournal) {
+      where.push('papers.has_journal = 0');
     }
 
     const fromClause = `FROM papers ${joins.join(' ')}`;

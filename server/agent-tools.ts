@@ -1,0 +1,593 @@
+import type {
+  ArxivPaper,
+  PaperQuery,
+  PaperSearchField,
+  PaperSortOrder,
+  PdfSource,
+} from './types.ts';
+import type { CatalogService } from './catalog-service.ts';
+import { getArxivLinks, getLatestVersion } from './gcs-utils.ts';
+import {
+  downloadAndSavePdf,
+  getLocalPdfStatus,
+  listDownloadedArxivIds,
+} from './pdf-proxy.ts';
+import { extractLocalPdfPageText } from './pdf-reader-server.ts';
+
+export interface JsonSchemaProperty {
+  type: 'string' | 'integer' | 'number' | 'boolean' | 'array';
+  description: string;
+  enum?: string[];
+  default?: unknown;
+  minimum?: number;
+  maximum?: number;
+  items?: { type: 'string' };
+}
+
+export interface JsonSchemaObject {
+  type: 'object';
+  properties: Record<string, JsonSchemaProperty>;
+  required?: string[];
+  additionalProperties?: boolean;
+}
+
+export interface AgentToolContext {
+  service: CatalogService;
+  localPdfDir: string;
+  fetchImpl?: typeof fetch;
+}
+
+export interface AgentToolResult {
+  text: string;
+  structuredContent: Record<string, unknown>;
+  isError?: boolean;
+}
+
+export interface AgentToolExample {
+  description: string;
+  args: Record<string, unknown>;
+}
+
+export interface AgentToolDefinition {
+  name: string;
+  cliAlias: string;
+  description: string;
+  positionalArg?: string;
+  inputSchema: JsonSchemaObject;
+  examples: AgentToolExample[];
+  execute: (
+    args: Record<string, unknown>,
+    ctx: AgentToolContext,
+  ) => Promise<AgentToolResult>;
+}
+
+function getPublishedDate(paper: ArxivPaper): string {
+  const created = paper.versions?.[0]?.created;
+  if (created) {
+    const ms = Date.parse(created);
+    if (!Number.isNaN(ms)) {
+      return new Date(ms).toISOString().slice(0, 10);
+    }
+  }
+  return paper.update_date || '';
+}
+
+function cleanLine(text: string): string {
+  return text.replace(/\s+/g, ' ').trim();
+}
+
+export function validateToolArgs(
+  tool: AgentToolDefinition,
+  rawArgs: unknown,
+): { ok: true; args: Record<string, unknown> } | { ok: false; error: string } {
+  if (rawArgs === undefined || rawArgs === null) {
+    const missing = (tool.inputSchema.required ?? []).filter(Boolean);
+    if (missing.length > 0) {
+      return {
+        ok: false,
+        error: `Missing required argument(s) for ${tool.name}: ${missing.join(', ')}`,
+      };
+    }
+    return { ok: true, args: {} };
+  }
+
+  if (typeof rawArgs !== 'object' || Array.isArray(rawArgs)) {
+    return { ok: false, error: `Arguments for ${tool.name} must be a JSON object.` };
+  }
+
+  const record = rawArgs as Record<string, unknown>;
+  const props = tool.inputSchema.properties;
+
+  if (tool.inputSchema.additionalProperties === false) {
+    for (const key of Object.keys(record)) {
+      if (!(key in props)) {
+        return {
+          ok: false,
+          error: `Unknown argument '${key}' for ${tool.name}. Allowed: ${Object.keys(props).join(', ')}`,
+        };
+      }
+    }
+  }
+
+  for (const req of tool.inputSchema.required ?? []) {
+    const val = record[req];
+    if (val === undefined || val === null || val === '') {
+      return {
+        ok: false,
+        error: `Missing required argument '${req}' for ${tool.name}.`,
+      };
+    }
+  }
+
+  for (const [key, value] of Object.entries(record)) {
+    if (value === undefined) continue;
+    const schema = props[key];
+    if (!schema) continue;
+
+    if (schema.type === 'string') {
+      if (typeof value !== 'string') {
+        return { ok: false, error: `Argument '${key}' must be a string.` };
+      }
+      if (schema.enum && !schema.enum.includes(value)) {
+        return {
+          ok: false,
+          error: `Argument '${key}' must be one of: ${schema.enum.join(', ')}.`,
+        };
+      }
+    } else if (schema.type === 'boolean') {
+      if (typeof value !== 'boolean') {
+        return { ok: false, error: `Argument '${key}' must be a boolean.` };
+      }
+    } else if (schema.type === 'integer') {
+      if (typeof value !== 'number' || !Number.isInteger(value)) {
+        return { ok: false, error: `Argument '${key}' must be an integer.` };
+      }
+      if (schema.minimum !== undefined && value < schema.minimum) {
+        return {
+          ok: false,
+          error: `Argument '${key}' must be >= ${schema.minimum}.`,
+        };
+      }
+      if (schema.maximum !== undefined && value > schema.maximum) {
+        return {
+          ok: false,
+          error: `Argument '${key}' must be <= ${schema.maximum}.`,
+        };
+      }
+    } else if (schema.type === 'number') {
+      if (typeof value !== 'number' || !Number.isFinite(value)) {
+        return { ok: false, error: `Argument '${key}' must be a number.` };
+      }
+    } else if (schema.type === 'array') {
+      if (!Array.isArray(value) || value.some((v) => typeof v !== 'string')) {
+        return {
+          ok: false,
+          error: `Argument '${key}' must be an array of strings.`,
+        };
+      }
+    }
+  }
+
+  return { ok: true, args: record };
+}
+
+export const AGENT_TOOLS: AgentToolDefinition[] = [
+  {
+    name: 'search_papers',
+    cliAlias: 'search',
+    positionalArg: 'query',
+    description:
+      'Search the local arXiv metadata catalogue (supports qualifiers like cat:cs.LG, -cat:hep-ph, author:"Last", after:2025-01, before:2026-06, is:downloaded, is:doi, sort:newest).',
+    inputSchema: {
+      type: 'object',
+      additionalProperties: false,
+      properties: {
+        query: {
+          type: 'string',
+          description: 'Search text and optional inline qualifiers.',
+        },
+        field: {
+          type: 'string',
+          enum: ['all', 'title', 'authors', 'abstract', 'id'],
+          default: 'all',
+          description: 'Field to search for non-qualifier text.',
+        },
+        category: {
+          type: 'string',
+          description: 'Filter to a single arXiv category (e.g. cs.LG).',
+        },
+        exclude_category: {
+          type: 'string',
+          description: 'Exclude a category (e.g. hep-ph).',
+        },
+        author: {
+          type: 'string',
+          description: 'Filter by author name substring.',
+        },
+        year_month: {
+          type: 'string',
+          description: 'Filter by publication month (YYYY-MM or YYMM).',
+        },
+        published_after: {
+          type: 'string',
+          description: 'Filter to papers published on/after YYYY-MM-DD.',
+        },
+        published_before: {
+          type: 'string',
+          description: 'Filter to papers published on/before YYYY-MM-DD.',
+        },
+        has_doi: {
+          type: 'boolean',
+          description: 'Only include papers with a DOI.',
+        },
+        has_journal: {
+          type: 'boolean',
+          description: 'Only include papers with a journal reference.',
+        },
+        downloaded_only: {
+          type: 'boolean',
+          description: 'Only include papers whose PDF is stored locally.',
+        },
+        sort: {
+          type: 'string',
+          enum: ['newest', 'oldest', 'relevance', 'id_asc', 'id_desc'],
+          default: 'newest',
+          description: 'Sort order for results.',
+        },
+        limit: {
+          type: 'integer',
+          minimum: 1,
+          maximum: 100,
+          default: 10,
+          description: 'Maximum number of papers to return.',
+        },
+        offset: {
+          type: 'integer',
+          minimum: 0,
+          default: 0,
+          description: 'Zero-based offset for pagination.',
+        },
+      },
+    },
+    examples: [
+      {
+        description: 'Latest machine learning papers',
+        args: { query: 'cat:cs.LG -cat:hep-ph transformer', limit: 5 },
+      },
+      {
+        description: 'Only locally downloaded papers',
+        args: { downloaded_only: true, limit: 10 },
+      },
+    ],
+    async execute(args, ctx) {
+      const limit = (args.limit as number | undefined) ?? 10;
+      const offset = (args.offset as number | undefined) ?? 0;
+      const downloadedIds = listDownloadedArxivIds(ctx.localPdfDir);
+
+      const query: PaperQuery = {
+        q: args.query as string | undefined,
+        field: args.field as PaperSearchField | undefined,
+        category: args.category as string | undefined,
+        excludeCategories: args.exclude_category
+          ? [String(args.exclude_category)]
+          : undefined,
+        author: args.author as string | undefined,
+        yearMonth: args.year_month as string | undefined,
+        publishedAfter: args.published_after as string | undefined,
+        publishedBefore: args.published_before as string | undefined,
+        hasDoi: Boolean(args.has_doi),
+        hasJournal: Boolean(args.has_journal),
+        downloadedOnly: Boolean(args.downloaded_only),
+        sort: args.sort as PaperSortOrder | undefined,
+        pageSize: limit,
+        offset,
+      };
+
+      const res = await ctx.service.queryPapers(query);
+      const enriched = res.items.map((paper) => ({
+        id: paper.id,
+        title: cleanLine(paper.title),
+        authors: cleanLine(paper.authors),
+        categories: paper.categories,
+        published_date: getPublishedDate(paper),
+        update_date: paper.update_date,
+        doi: paper.doi,
+        downloaded: downloadedIds.has(paper.id),
+        abs_url: getArxivLinks(paper).absUrl,
+        pdf_url: getArxivLinks(paper).pdfUrl,
+      }));
+
+      const nextOffset = res.hasMore ? offset + enriched.length : null;
+      const lines = enriched.map((p, idx) => {
+        const dlTag = p.downloaded ? ' [downloaded]' : '';
+        return `${offset + idx + 1}. ${p.id} (${p.published_date}, ${p.categories})${dlTag} — ${p.title}\n   ${p.authors}`;
+      });
+      if (lines.length === 0) {
+        lines.push('No matching papers found.');
+      } else if (nextOffset !== null) {
+        lines.push(`\nMore results available. Next page: --offset ${nextOffset}`);
+      }
+
+      return {
+        text: lines.join('\n'),
+        structuredContent: {
+          items: enriched,
+          total: res.total,
+          count: enriched.length,
+          offset,
+          limit,
+          hasMore: res.hasMore,
+          nextOffset,
+          mode: res.mode,
+          partial: res.partial,
+          queryTimeMs: res.queryTimeMs,
+        },
+      };
+    },
+  },
+  {
+    name: 'get_paper',
+    cliAlias: 'get',
+    positionalArg: 'id',
+    description:
+      'Retrieve complete metadata, version history, arXiv/GCS links, and local PDF status for one paper ID.',
+    inputSchema: {
+      type: 'object',
+      additionalProperties: false,
+      required: ['id'],
+      properties: {
+        id: {
+          type: 'string',
+          description: 'arXiv identifier (e.g. 0704.0001 or gr-qc/9801108).',
+        },
+      },
+    },
+    examples: [
+      { description: 'Inspect paper metadata', args: { id: '0704.0001' } },
+      { description: 'Inspect legacy archive paper', args: { id: 'gr-qc/9801108' } },
+    ],
+    async execute(args, ctx) {
+      const id = String(args.id).trim();
+      const paper = await ctx.service.getPaperById(id);
+      if (!paper) {
+        return {
+          text: `Paper not found: ${id}`,
+          structuredContent: { error: `Paper not found: ${id}` },
+          isError: true,
+        };
+      }
+      const latestVersion = getLatestVersion(paper);
+      const links = getArxivLinks(paper, latestVersion);
+      const pdfStatus = getLocalPdfStatus(paper.id, ctx.localPdfDir, latestVersion);
+
+      const text = [
+        `${paper.id} — ${cleanLine(paper.title)}`,
+        `Authors: ${cleanLine(paper.authors)}`,
+        `Categories: ${paper.categories}`,
+        `Published: ${getPublishedDate(paper)} | Updated: ${paper.update_date || '—'} | Latest: ${latestVersion}`,
+        `PDF: ${pdfStatus.downloaded ? `downloaded (${pdfStatus.relativePath})` : 'not downloaded locally'}`,
+        `arXiv: ${links.absUrl}`,
+        '',
+        cleanLine(paper.abstract),
+      ].join('\n');
+
+      return {
+        text,
+        structuredContent: {
+          paper,
+          links,
+          pdf_status: pdfStatus,
+        },
+      };
+    },
+  },
+  {
+    name: 'download_paper_pdf',
+    cliAlias: 'download',
+    positionalArg: 'id',
+    description:
+      'Explicitly download a paper PDF from arXiv.org or the GCS mirror and store it locally for offline reading.',
+    inputSchema: {
+      type: 'object',
+      additionalProperties: false,
+      required: ['id'],
+      properties: {
+        id: {
+          type: 'string',
+          description: 'arXiv identifier (e.g. 2612.41457 or gr-qc/9801108).',
+        },
+        source: {
+          type: 'string',
+          enum: ['auto', 'arxiv', 'gcs'],
+          default: 'auto',
+          description: 'Upstream PDF source preference.',
+        },
+        version: {
+          type: 'string',
+          description: 'Optional version string (e.g. v1, v2). Defaults to latest.',
+        },
+      },
+    },
+    examples: [
+      { description: 'Download latest PDF locally', args: { id: '0704.0001' } },
+      {
+        description: 'Download specific version from GCS',
+        args: { id: '0704.0001', version: 'v2', source: 'gcs' },
+      },
+    ],
+    async execute(args, ctx) {
+      const id = String(args.id).trim();
+      let version = args.version as string | undefined;
+      if (!version) {
+        const paper = await ctx.service.getPaperById(id);
+        if (paper) {
+          version = getLatestVersion(paper);
+        }
+      }
+      const source = (args.source as PdfSource | undefined) ?? 'auto';
+      const status = await downloadAndSavePdf(
+        id,
+        { localPdfDir: ctx.localPdfDir, source, version },
+        ctx.fetchImpl,
+      );
+      return {
+        text: `Stored ${status.id} (${status.version}) locally at ${status.relativePath} (${status.sizeBytes ?? 0} bytes, source: ${status.source ?? 'local'}).`,
+        structuredContent: { ...status },
+      };
+    },
+  },
+  {
+    name: 'read_paper_page',
+    cliAlias: 'read',
+    positionalArg: 'id',
+    description:
+      'Extract text from a specific page of a locally downloaded paper PDF. Never auto-downloads; run download_paper_pdf first if missing.',
+    inputSchema: {
+      type: 'object',
+      additionalProperties: false,
+      required: ['id'],
+      properties: {
+        id: {
+          type: 'string',
+          description: 'arXiv identifier of a locally downloaded paper.',
+        },
+        page: {
+          type: 'integer',
+          minimum: 1,
+          default: 1,
+          description: '1-based page number to read.',
+        },
+        version: {
+          type: 'string',
+          description: 'Optional version string (e.g. v1, v2).',
+        },
+        max_chars: {
+          type: 'integer',
+          minimum: 100,
+          maximum: 50000,
+          default: 8000,
+          description: 'Maximum characters returned from the page.',
+        },
+        char_offset: {
+          type: 'integer',
+          minimum: 0,
+          default: 0,
+          description: 'Character offset for continuing a truncated page.',
+        },
+      },
+    },
+    examples: [
+      { description: 'Read page 1 of a local PDF', args: { id: '0704.0001', page: 1 } },
+    ],
+    async execute(args, ctx) {
+      const id = String(args.id).trim();
+      let version = args.version as string | undefined;
+      if (!version) {
+        const paper = await ctx.service.getPaperById(id);
+        if (paper) {
+          const latestVersion = getLatestVersion(paper);
+          if (getLocalPdfStatus(id, ctx.localPdfDir, latestVersion).downloaded) {
+            version = latestVersion;
+          } else if (Array.isArray(paper.versions) && paper.versions.length > 0) {
+            for (let i = paper.versions.length - 1; i >= 0; i -= 1) {
+              const candidate = paper.versions[i]?.version;
+              if (
+                candidate &&
+                candidate !== latestVersion &&
+                getLocalPdfStatus(id, ctx.localPdfDir, candidate).downloaded
+              ) {
+                version = candidate;
+                break;
+              }
+            }
+            version ??= latestVersion;
+          } else {
+            version = latestVersion;
+          }
+        }
+      }
+      const res = await extractLocalPdfPageText({
+        id,
+        localPdfDir: ctx.localPdfDir,
+        version,
+        page: (args.page as number | undefined) ?? 1,
+        maxChars: (args.max_chars as number | undefined) ?? 8000,
+        charOffset: (args.char_offset as number | undefined) ?? 0,
+      });
+
+      const header = `[${res.id} ${res.version} — Page ${res.page}/${res.totalPages}${res.truncated ? `, truncated; next --char-offset ${res.nextOffset}` : ''}]`;
+      return {
+        text: `${header}\n\n${res.text}`,
+        structuredContent: { ...res },
+      };
+    },
+  },
+  {
+    name: 'list_categories',
+    cliAlias: 'categories',
+    description:
+      'List top arXiv categories in the catalogue with paper counts (counts available once SQLite index is ready).',
+    inputSchema: {
+      type: 'object',
+      additionalProperties: false,
+      properties: {
+        limit: {
+          type: 'integer',
+          minimum: 1,
+          maximum: 200,
+          default: 30,
+          description: 'Maximum number of categories to return.',
+        },
+      },
+    },
+    examples: [{ description: 'Top 20 categories', args: { limit: 20 } }],
+    async execute(args, ctx) {
+      const limit = (args.limit as number | undefined) ?? 30;
+      const categories = ctx.service.getCategories(limit);
+      const lines = categories.map((c) =>
+        c.count !== null ? `${c.code}\t${c.count}` : c.code,
+      );
+      return {
+        text: lines.join('\n'),
+        structuredContent: { categories },
+      };
+    },
+  },
+  {
+    name: 'catalog_status',
+    cliAlias: 'status',
+    description:
+      'Report catalogue indexing mode/progress, snapshot file details, and number of locally downloaded PDFs.',
+    inputSchema: {
+      type: 'object',
+      additionalProperties: false,
+      properties: {},
+    },
+    examples: [{ description: 'Check index and PDF cache status', args: {} }],
+    async execute(_args, ctx) {
+      const status = ctx.service.getStatus();
+      const downloadedCount = listDownloadedArxivIds(ctx.localPdfDir).size;
+      const text = [
+        `Mode: ${status.mode} (${status.progressPercent}%)`,
+        `Indexed: ${status.indexedCount.toLocaleString('en-US')}`,
+        `Snapshot: ${status.filePath} (${status.fileSizeBytes} bytes)`,
+        `Local PDFs: ${downloadedCount}`,
+        `PDF Dir: ${ctx.localPdfDir}`,
+      ].join('\n');
+      return {
+        text,
+        structuredContent: {
+          ...status,
+          downloaded_count: downloadedCount,
+          local_pdf_dir: ctx.localPdfDir,
+        },
+      };
+    },
+  },
+];
+
+export function findAgentTool(nameOrAlias: string): AgentToolDefinition | undefined {
+  return AGENT_TOOLS.find(
+    (t) => t.name === nameOrAlias || t.cliAlias === nameOrAlias,
+  );
+}

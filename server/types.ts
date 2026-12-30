@@ -34,14 +34,25 @@ export interface PaperQuery {
   q?: string;
   field?: PaperSearchField;
   category?: string;
+  categories?: string[];
+  excludeCategories?: string[];
+  author?: string;
+  title?: string;
   yearMonth?: string;
+  publishedAfter?: string;
+  publishedBefore?: string;
   hasDoi?: boolean;
+  noDoi?: boolean;
   hasJournal?: boolean;
+  noJournal?: boolean;
   downloadedOnly?: boolean;
+  excludeDownloaded?: boolean;
   ids?: string[];
+  excludeIds?: string[];
   sort?: PaperSortOrder;
   page?: number;
   pageSize?: number;
+  offset?: number;
 }
 
 export interface PaginatedPapersResponse {

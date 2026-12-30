@@ -9,7 +9,7 @@ Built with **Vite**, **React 19**, **TypeScript**, **Tailwind CSS v4**, **shadcn
 ## Features
 
 - **Instant startup on a 5.5 GB NDJSON snapshot**: Serves the **latest published articles** immediately via backward byte-offset streaming while a background worker builds a full-text SQLite FTS5 index.
-- **Full-text search & faceted filtering**: Search across all fields or specifically by Title, Authors, Abstract, or arXiv ID (both modern `0704.0001` / `2612.41457` and legacy `gr-qc/9801108` / `supr-con/9609002` formats). Filter by category, publication month (`YYYY-MM` or `YYMM`), DOI presence, and journal publication.
+- **Full-text search & faceted filtering**: Search across all fields or specifically by Title, Authors, Abstract, or arXiv ID (both modern `0704.0001` / `2612.41457` and legacy `gr-qc/9801108` / `supr-con/9609002` formats). Supports inline qualifiers with removable filter chips (`cat:cs.LG,cs.AI`, `-cat:hep-ph`, `author:"Last"`, `title:keyword`, `id:0704.0001`, `month:2026-12`, `after:2025-01`, `before:30d`, `is:downloaded`, `is:doi`, `is:journal`, `-is:...`, and `sort:oldest|newest|relevance`). Filter by category, publication month (`YYYY-MM` or `YYMM`), DOI presence, journal publication, and locally downloaded PDFs.
 - **Cards & responsive Table views**: Displays rendered LaTeX math (KaTeX) in titles and abstracts, publication dates (with update date when different), version counts, and direct links to `https://arxiv.org/abs/{id}`, `https://arxiv.org/pdf/{id}`, and DOI resolvers.
 - **Article detail modal & embedded PDF reader**:
   - **Split**, **Metadata**, and **PDF** layout modes inside a native `<dialog>` modal.
@@ -19,6 +19,7 @@ Built with **Vite**, **React 19**, **TypeScript**, **Tailwind CSS v4**, **shadcn
   - Select papers in the catalogue to generate a deduplicated `gsutil -m cp -I` download script (`download-arxiv.sh`) or URI list (`arxiv-gcs-uris.txt`).
   - Ready-to-copy `gsutil` presets (list archives, download March 2020 `2003/` PDFs, download full archive) and an interactive command builder with live **JSON API** and **XML API** URLs.
   - Live **GCS Bucket Explorer** querying `https://storage.googleapis.com/storage/v1/b/arxiv-dataset/o` with folder breadcrumbs, pagination, direct HTTPS downloads, and `gsutil cp` copy buttons.
+- **Agent-native CLI, MCP & SKILL surface**: Shared 6-tool registry (`search_papers`, `get_paper`, `download_paper_pdf`, `read_paper_page`, `list_categories`, `catalog_status`) exposed identically via standalone CLI subcommands, stdio MCP, HTTP `POST /mcp`, private `0600` Unix socket (`<cache-dir>/arxiv.sock`), and generated `SKILL.md` (`GET /api/skill`).
 - **Accessible Light / Dark / System theming**: Follows OS preference via `<meta name="color-scheme" content="light dark">` with FOUC-free persistence in `localStorage`.
 
 ---
@@ -91,12 +92,14 @@ Served by `server/vite-arxiv-plugin.ts` during both `npm run dev` and `npm run p
 | :--- | :--- |
 | `GET /api/status` | Index mode (`streaming`, `indexing`, `indexed`), progress, file size, error state. |
 | `GET /api/categories?limit=50` | Top categories with counts (or fallback list while indexing). |
-| `GET /api/papers` | Paginated search/filter. Query params: `q`, `field`, `category`, `yearMonth` (`YYYY-MM` or `YYMM`), `hasDoi`, `hasJournal`, `sort` (`newest`, `oldest`, `relevance`, `id_asc`, `id_desc`), `page`, `pageSize`. |
+| `GET /api/papers` | Paginated search/filter. Query params: `q`, `field`, `category`, `excludeCategory`, `author`, `title`, `yearMonth` (`YYYY-MM` or `YYMM`), `publishedAfter`, `publishedBefore`, `hasDoi`, `noDoi`, `hasJournal`, `noJournal`, `downloadedOnly`, `sort` (`newest`, `oldest`, `relevance`, `id_asc`, `id_desc`), `page`, `pageSize`, `offset`. |
 | `GET /api/papers/<id>` | Fetch full metadata JSON for a single paper (supports legacy IDs containing `/`, e.g. `gr-qc/9801108`). |
 | `GET /api/pdf-status/<id>?version=vN` | Read-only check whether a PDF version exists in local storage. |
 | `POST /api/pdf-download/<id>?source=auto\|arxiv\|gcs&version=vN` | Explicitly downloads a PDF and stores it locally. |
 | `GET /api/pdf/<id>?version=vN` | Streams a **locally stored** PDF inline (`404` if not downloaded). |
 | `POST /api/index/rebuild` | Terminates any running worker and rebuilds the SQLite FTS5 index. |
+| `POST /mcp` | JSON-RPC 2.0 MCP endpoint exposing all 6 agent tools (`202` for notifications). |
+| `GET /api/skill` | Returns generated `SKILL.md` documentation for AI agents. |
 
 ---
 
@@ -119,15 +122,21 @@ arxiv-client/
 ├── server/
 │   ├── types.ts                       # Shared TypeScript interfaces
 │   ├── gcs-utils.ts                   # Pure arXiv ID, GCS URL & gsutil command helpers
+│   ├── query-parser.ts                # Inline search qualifier parser & merger
 │   ├── jsonl-scanner.ts               # Streaming reader & O(log N) backward latest-first scan
-│   ├── sqlite-core.mjs                # node:sqlite FTS5 builder & read-only query engine
+│   ├── sqlite-core.mjs                # node:sqlite / bun:sqlite FTS5 builder & query engine
 │   ├── sqlite-core.d.mts              # TypeScript declarations for sqlite-core.mjs
 │   ├── index-worker.mjs               # Background worker thread for indexing
 │   ├── catalog-service.ts             # Coordinates streaming mode, worker & indexed reader
 │   ├── pdf-proxy.ts                   # ID validation, local PDF store & on-demand fetcher
-│   ├── vite-arxiv-plugin.ts           # Vite dev/preview API middleware
+│   ├── pdf-reader-server.ts           # Lazy PDF.js page-text extractor for local PDFs
+│   ├── agent-tools.ts                 # Unified 6-tool registry & JSON-schema validator
+│   ├── agent-skill.ts                 # Dynamic SKILL.md renderer
+│   ├── mcp-server.ts                  # JSON-RPC 2.0 MCP handler & stdio transport
+│   ├── cli-client.ts                  # Schema-driven CLI parser, help & HTTP/Unix MCP client
+│   ├── vite-arxiv-plugin.ts           # Vite dev/preview API middleware (+ /mcp, /api/skill)
 │   ├── standalone-handler.ts          # Runtime-agnostic fetch handler & CLI parser
-│   ├── bun-entry.ts                   # Standalone Bun executable entrypoint
+│   ├── bun-entry.ts                   # Standalone Bun server, Unix socket, CLI & MCP entry
 │   └── __tests__/                     # Server unit tests (Node environment)
 ├── scripts/
 │   └── generate-embedded-assets.mjs   # Generates static Bun file-import manifest from dist/
@@ -228,7 +237,29 @@ Options:
   --no-index     # Streaming only (skip background SQLite FTS5 indexing)
 ```
 
-In standalone mode, the server uses Bun's built-in `bun:sqlite` with cooperative in-process indexing (yielding between batches so queries remain responsive) and falls back automatically to checking the executable's directory for `arxiv-metadata-oai-snapshot.json` if not found in the current working directory.
+In standalone mode, the server uses Bun's built-in `bun:sqlite` with cooperative in-process indexing (yielding between batches so queries remain responsive), binds a private `0600` Unix domain socket at `<cache-dir>/arxiv.sock` (on macOS/Linux), and falls back automatically to checking the executable's directory for `arxiv-metadata-oai-snapshot.json` if not found in the current working directory.
+
+#### Agent CLI & MCP Modes
+```bash
+# Search with inline qualifiers and structured JSON output
+./dist-bin/arxiv-client search "cat:cs.LG -cat:hep-ph sort:oldest" --limit 5 --json
+
+# Inspect metadata, download explicitly, and extract page text locally
+./dist-bin/arxiv-client get 0704.0001
+./dist-bin/arxiv-client download 0704.0001 --source arxiv
+./dist-bin/arxiv-client read 0704.0001 --page 1 --json
+
+# List tools or print generated agent SKILL.md
+./dist-bin/arxiv-client tools --json
+./dist-bin/arxiv-client skill
+
+# Call a running server via HTTP /mcp or Unix socket
+./dist-bin/arxiv-client status --url http://127.0.0.1:4173 --json
+./dist-bin/arxiv-client status --socket ./.arxiv-cache/arxiv.sock --json
+
+# Run as a stdio MCP server (automatically proxies through live arxiv.sock if present)
+./dist-bin/arxiv-client mcp
+```
 
 ---
 

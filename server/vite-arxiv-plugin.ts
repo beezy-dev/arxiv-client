@@ -8,6 +8,8 @@ import type {
   PdfSource,
 } from './types.ts';
 import { CatalogService } from './catalog-service.ts';
+import { renderSkillMarkdown } from './agent-skill.ts';
+import { handleMcpMessage } from './mcp-server.ts';
 import {
   downloadAndSavePdf,
   getLocalPdfStatus,
@@ -51,15 +53,27 @@ function parsePaperQuery(params: URLSearchParams): PaperQuery {
   const sortParam = params.get('sort') as PaperSortOrder | null;
   const pageRaw = Number(params.get('page') ?? '1');
   const pageSizeRaw = Number(params.get('pageSize') ?? '20');
+  const offsetRaw = params.get('offset');
+  const excludeParam = params.get('excludeCategory');
 
   return {
     q: params.get('q') ?? undefined,
     field: fieldParam && VALID_FIELDS.has(fieldParam) ? fieldParam : 'all',
     category: params.get('category') ?? undefined,
+    excludeCategories: excludeParam
+      ? excludeParam.split(',').map((s) => s.trim()).filter(Boolean)
+      : undefined,
+    author: params.get('author') ?? undefined,
+    title: params.get('title') ?? undefined,
     yearMonth: params.get('yearMonth') ?? undefined,
+    publishedAfter: params.get('publishedAfter') ?? undefined,
+    publishedBefore: params.get('publishedBefore') ?? undefined,
     hasDoi: params.get('hasDoi') === 'true' || params.get('hasDoi') === '1',
+    noDoi: params.get('noDoi') === 'true' || params.get('noDoi') === '1',
     hasJournal:
       params.get('hasJournal') === 'true' || params.get('hasJournal') === '1',
+    noJournal:
+      params.get('noJournal') === 'true' || params.get('noJournal') === '1',
     downloadedOnly:
       params.get('downloadedOnly') === 'true' ||
       params.get('downloadedOnly') === '1',
@@ -69,7 +83,26 @@ function parsePaperQuery(params: URLSearchParams): PaperQuery {
       Number.isFinite(pageSizeRaw) && pageSizeRaw >= 1
         ? Math.min(100, Math.floor(pageSizeRaw))
         : 20,
+    offset:
+      offsetRaw !== null && Number.isFinite(Number(offsetRaw)) && Number(offsetRaw) >= 0
+        ? Math.floor(Number(offsetRaw))
+        : undefined,
   };
+}
+
+function readJsonBody(req: IncomingMessage): Promise<unknown> {
+  return new Promise((resolve, reject) => {
+    const chunks: Buffer[] = [];
+    req.on('data', (chunk) => chunks.push(Buffer.from(chunk)));
+    req.on('end', () => {
+      try {
+        resolve(JSON.parse(Buffer.concat(chunks).toString('utf8')));
+      } catch (err) {
+        reject(err);
+      }
+    });
+    req.on('error', reject);
+  });
 }
 
 function createApiMiddleware(
@@ -82,7 +115,7 @@ function createApiMiddleware(
     next: () => void,
   ): Promise<void> => {
     const rawUrl = req.url ?? '';
-    if (!rawUrl.startsWith('/api/')) {
+    if (!rawUrl.startsWith('/api/') && !rawUrl.startsWith('/mcp')) {
       next();
       return;
     }
@@ -91,6 +124,36 @@ function createApiMiddleware(
     const pathname = url.pathname;
 
     try {
+      if (req.method === 'POST' && pathname === '/mcp') {
+        let body: unknown;
+        try {
+          body = await readJsonBody(req);
+        } catch {
+          sendJson(res, 400, {
+            jsonrpc: '2.0',
+            id: null,
+            error: { code: -32700, message: 'Parse error: invalid JSON.' },
+          });
+          return;
+        }
+        const rpcResp = await handleMcpMessage(body, { service, localPdfDir });
+        if (rpcResp === null) {
+          res.statusCode = 202;
+          res.end();
+          return;
+        }
+        sendJson(res, 200, rpcResp);
+        return;
+      }
+
+      if (req.method === 'GET' && pathname === '/api/skill') {
+        res.statusCode = 200;
+        res.setHeader('Content-Type', 'text/markdown; charset=utf-8');
+        res.setHeader('Cache-Control', 'no-cache');
+        res.end(renderSkillMarkdown());
+        return;
+      }
+
       if (req.method === 'GET' && pathname === '/api/status') {
         sendJson(res, 200, service.getStatus());
         return;

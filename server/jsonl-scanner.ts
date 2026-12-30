@@ -130,22 +130,39 @@ export function matchesPaperQuery(paper: ArxivPaper, query: PaperQuery): boolean
   if (Array.isArray(query.ids) && !query.ids.includes(paper.id)) {
     return false;
   }
+  if (Array.isArray(query.excludeIds) && query.excludeIds.includes(paper.id)) {
+    return false;
+  }
 
-  if (query.category) {
-    const target = query.category.trim();
-    if (target) {
-      const cats = paper.categories ? paper.categories.split(/\s+/) : [];
-      if (!cats.includes(target)) {
-        return false;
-      }
+  const includeCats = Array.from(
+    new Set([
+      ...(query.categories ?? []),
+      ...(query.category?.trim() ? [query.category.trim()] : []),
+    ]),
+  ).filter(Boolean);
+  const excludeCats = (query.excludeCategories ?? []).filter(Boolean);
+
+  if (includeCats.length > 0 || excludeCats.length > 0) {
+    const cats = paper.categories ? paper.categories.split(/\s+/) : [];
+    if (includeCats.length > 0 && !includeCats.some((c) => cats.includes(c))) {
+      return false;
+    }
+    if (excludeCats.length > 0 && excludeCats.some((c) => cats.includes(c))) {
+      return false;
     }
   }
 
   if (query.hasDoi && !paper.doi?.trim()) {
     return false;
   }
+  if (query.noDoi && paper.doi?.trim()) {
+    return false;
+  }
 
   if (query.hasJournal && !paper['journal-ref']?.trim()) {
+    return false;
+  }
+  if (query.noJournal && paper['journal-ref']?.trim()) {
     return false;
   }
 
@@ -155,6 +172,48 @@ export function matchesPaperQuery(paper: ArxivPaper, query: PaperQuery): boolean
       const paperYm = getPaperYearMonth(paper);
       const paperYymm = getPaperYymm(paper);
       if (paperYm !== norm.yearMonth && paperYymm !== norm.yymm) {
+        return false;
+      }
+    }
+  }
+
+  if (query.publishedAfter?.trim() || query.publishedBefore?.trim()) {
+    const pubAt = getPaperPublishedAt(paper);
+    if (query.publishedAfter?.trim()) {
+      const afterBound =
+        query.publishedAfter.trim().length === 10
+          ? `${query.publishedAfter.trim()}T00:00:00.000Z`
+          : query.publishedAfter.trim();
+      if (!pubAt || pubAt < afterBound) {
+        return false;
+      }
+    }
+    if (query.publishedBefore?.trim()) {
+      const beforeBound =
+        query.publishedBefore.trim().length === 10
+          ? `${query.publishedBefore.trim()}T23:59:59.999Z`
+          : query.publishedBefore.trim();
+      if (!pubAt || pubAt > beforeBound) {
+        return false;
+      }
+    }
+  }
+
+  if (query.author?.trim()) {
+    const authorHaystack = paper.authors.toLowerCase();
+    const authorTokens = query.author.trim().toLowerCase().split(/\s+/).filter(Boolean);
+    for (const token of authorTokens) {
+      if (!authorHaystack.includes(token)) {
+        return false;
+      }
+    }
+  }
+
+  if (query.title?.trim()) {
+    const titleHaystack = paper.title.toLowerCase();
+    const titleTokens = query.title.trim().toLowerCase().split(/\s+/).filter(Boolean);
+    for (const token of titleTokens) {
+      if (!titleHaystack.includes(token)) {
         return false;
       }
     }
@@ -501,17 +560,29 @@ export async function scanJsonlPapers(
   const start = Date.now();
   const page = Math.max(1, Math.floor(query.page ?? 1));
   const pageSize = Math.min(100, Math.max(1, Math.floor(query.pageSize ?? 20)));
-  const skip = (page - 1) * pageSize;
+  const skip =
+    typeof query.offset === 'number' && Number.isFinite(query.offset) && query.offset >= 0
+      ? Math.floor(query.offset)
+      : (page - 1) * pageSize;
   const targetMatches = skip + pageSize + 1;
   const sort: PaperSortOrder = query.sort ?? 'newest';
 
   const hasFilter = Boolean(
     query.q?.trim() ||
+      query.author?.trim() ||
+      query.title?.trim() ||
       query.category?.trim() ||
+      (query.categories && query.categories.length > 0) ||
+      (query.excludeCategories && query.excludeCategories.length > 0) ||
       query.yearMonth?.trim() ||
+      query.publishedAfter?.trim() ||
+      query.publishedBefore?.trim() ||
       query.hasDoi ||
+      query.noDoi ||
       query.hasJournal ||
-      Array.isArray(query.ids),
+      query.noJournal ||
+      Array.isArray(query.ids) ||
+      (Array.isArray(query.excludeIds) && query.excludeIds.length > 0),
   );
 
   if (Array.isArray(query.ids) && query.ids.length === 0) {

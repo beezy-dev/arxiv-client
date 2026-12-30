@@ -150,4 +150,28 @@ describe('jsonl-scanner', () => {
     const missing = await findPaperByIdInJsonl(jsonlPath, '9999.99999');
     expect(missing).toBeNull();
   });
+
+  it('supports multi-category, excludeCategories, published date bounds, author, and offset', async () => {
+    const multiCat = await scanJsonlPapers(jsonlPath, {
+      categories: ['cs.LG', 'hep-ph'],
+    });
+    expect(multiCat.items.map((p) => p.id)).toEqual(['2003.00001', '0704.0001']);
+
+    const excluded = await scanJsonlPapers(jsonlPath, {
+      excludeCategories: ['hep-ph'],
+    });
+    expect(excluded.items.map((p) => p.id)).toEqual(['2003.00001', 'gr-qc/9801108']);
+
+    const after = await scanJsonlPapers(jsonlPath, {
+      publishedAfter: '2007-01-01',
+    });
+    expect(after.items.map((p) => p.id)).toEqual(['2003.00001', '0704.0001']);
+
+    const byAuthor = await scanJsonlPapers(jsonlPath, { author: 'Bob José' });
+    expect(byAuthor.items.map((p) => p.id)).toEqual(['2003.00001']);
+
+    const paged = await scanJsonlPapers(jsonlPath, { offset: 1, pageSize: 1 });
+    expect(paged.items.map((p) => p.id)).toEqual(['0704.0001']);
+    expect(paged.hasMore).toBe(true);
+  });
 });

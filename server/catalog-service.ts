@@ -12,6 +12,7 @@ import type {
 } from './types.ts';
 import { findPaperByIdInJsonl, scanJsonlPapers } from './jsonl-scanner.ts';
 import { listDownloadedArxivIds } from './pdf-proxy.ts';
+import { mergeParsedQualifiers } from './query-parser.ts';
 import {
   buildSqliteIndex,
   isIndexValid,
@@ -266,12 +267,20 @@ export class CatalogService {
   }
 
   async queryPapers(query: PaperQuery = {}): Promise<PaginatedPapersResponse> {
-    const effectiveQuery: PaperQuery = query.downloadedOnly
+    const merged = mergeParsedQualifiers(query);
+    const needsDownloaded = Boolean(
+      merged.downloadedOnly || merged.excludeDownloaded,
+    );
+    const downloadedList = needsDownloaded
+      ? Array.from(listDownloadedArxivIds(this.localPdfDir))
+      : null;
+    const effectiveQuery: PaperQuery = downloadedList
       ? {
-          ...query,
-          ids: Array.from(listDownloadedArxivIds(this.localPdfDir)),
+          ...merged,
+          ...(merged.downloadedOnly ? { ids: downloadedList } : {}),
+          ...(merged.excludeDownloaded ? { excludeIds: downloadedList } : {}),
         }
-      : query;
+      : merged;
     if (this.reader) {
       return this.reader.queryPapers(effectiveQuery);
     }

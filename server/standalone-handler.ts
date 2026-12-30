@@ -7,6 +7,8 @@ import type {
   PdfSource,
 } from './types.ts';
 import type { CatalogService } from './catalog-service.ts';
+import { renderSkillMarkdown } from './agent-skill.ts';
+import { handleMcpMessage } from './mcp-server.ts';
 import {
   downloadAndSavePdf,
   getLocalPdfStatus,
@@ -252,15 +254,27 @@ function parsePaperQuery(params: URLSearchParams): PaperQuery {
   const sortParam = params.get('sort') as PaperSortOrder | null;
   const pageRaw = Number(params.get('page') ?? '1');
   const pageSizeRaw = Number(params.get('pageSize') ?? '20');
+  const offsetRaw = params.get('offset');
+  const excludeParam = params.get('excludeCategory');
 
   return {
     q: params.get('q') ?? undefined,
     field: fieldParam && VALID_FIELDS.has(fieldParam) ? fieldParam : 'all',
     category: params.get('category') ?? undefined,
+    excludeCategories: excludeParam
+      ? excludeParam.split(',').map((s) => s.trim()).filter(Boolean)
+      : undefined,
+    author: params.get('author') ?? undefined,
+    title: params.get('title') ?? undefined,
     yearMonth: params.get('yearMonth') ?? undefined,
+    publishedAfter: params.get('publishedAfter') ?? undefined,
+    publishedBefore: params.get('publishedBefore') ?? undefined,
     hasDoi: params.get('hasDoi') === 'true' || params.get('hasDoi') === '1',
+    noDoi: params.get('noDoi') === 'true' || params.get('noDoi') === '1',
     hasJournal:
       params.get('hasJournal') === 'true' || params.get('hasJournal') === '1',
+    noJournal:
+      params.get('noJournal') === 'true' || params.get('noJournal') === '1',
     downloadedOnly:
       params.get('downloadedOnly') === 'true' ||
       params.get('downloadedOnly') === '1',
@@ -270,6 +284,10 @@ function parsePaperQuery(params: URLSearchParams): PaperQuery {
       Number.isFinite(pageSizeRaw) && pageSizeRaw >= 1
         ? Math.min(100, Math.floor(pageSizeRaw))
         : 20,
+    offset:
+      offsetRaw !== null && Number.isFinite(Number(offsetRaw)) && Number(offsetRaw) >= 0
+        ? Math.floor(Number(offsetRaw))
+        : undefined,
   };
 }
 
@@ -292,8 +310,39 @@ export function createStandaloneFetchHandler(
     const pathname = url.pathname;
     const method = request.method.toUpperCase();
 
+    if (pathname === '/mcp' && method === 'POST') {
+      let body: unknown;
+      try {
+        body = await request.json();
+      } catch {
+        return jsonResponse(
+          {
+            jsonrpc: '2.0',
+            id: null,
+            error: { code: -32700, message: 'Parse error: invalid JSON.' },
+          },
+          400,
+        );
+      }
+      const rpcResp = await handleMcpMessage(body, { service, localPdfDir });
+      if (rpcResp === null) {
+        return new Response(null, { status: 202 });
+      }
+      return jsonResponse(rpcResp, 200);
+    }
+
     if (pathname.startsWith('/api/')) {
       try {
+        if (method === 'GET' && pathname === '/api/skill') {
+          return new Response(renderSkillMarkdown(), {
+            status: 200,
+            headers: {
+              'Content-Type': 'text/markdown; charset=utf-8',
+              'Cache-Control': 'no-cache',
+            },
+          });
+        }
+
         if (method === 'GET' && pathname === '/api/status') {
           return jsonResponse(service.getStatus(), 200);
         }

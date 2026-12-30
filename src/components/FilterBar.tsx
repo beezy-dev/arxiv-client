@@ -1,3 +1,4 @@
+import { useMemo } from 'react';
 import {
   IconLayoutGrid,
   IconList,
@@ -8,6 +9,10 @@ import type {
   PaperSearchField,
   PaperSortOrder,
 } from '../../server/types.ts';
+import {
+  parseSearchQuery,
+  removeQualifierToken,
+} from '../../server/query-parser.ts';
 import { Button } from '@/components/ui/button';
 import { Input } from '@/components/ui/input';
 import { Checkbox } from '@/components/ui/checkbox';
@@ -62,6 +67,8 @@ export function FilterBar({
   hasAnyFilter,
   isIndexed,
 }: FilterBarProps) {
+  const parsed = useMemo(() => parseSearchQuery(searchText), [searchText]);
+
   return (
     <section
       aria-label="Catalogue search and filters"
@@ -139,6 +146,42 @@ export function FilterBar({
           </select>
         </div>
       </div>
+
+      {parsed.tokens.length > 0 ? (
+        <div
+          aria-label="Active search qualifiers"
+          className="flex flex-wrap items-center gap-1.5"
+        >
+          {parsed.tokens.map((tok, idx) => (
+            <button
+              key={`${tok.start}-${tok.raw}-${idx}`}
+              type="button"
+              onClick={() =>
+                onSearchTextChange(removeQualifierToken(searchText, tok))
+              }
+              aria-label={`Remove qualifier ${tok.raw}`}
+              className={cn(
+                'inline-flex items-center gap-1 rounded-full border px-2.5 py-0.5 font-mono text-[11px] font-medium transition-colors cursor-pointer',
+                tok.negated
+                  ? 'border-destructive/40 bg-destructive-soft text-destructive hover:opacity-85'
+                  : 'border-primary/30 bg-primary-soft text-primary hover:opacity-85',
+              )}
+            >
+              <span>{tok.raw}</span>
+              <IconX className="size-3" aria-hidden="true" />
+            </button>
+          ))}
+        </div>
+      ) : (
+        <p className="text-[11px] text-muted-foreground">
+          Qualifiers:{' '}
+          <code className="font-mono">cat:cs.LG</code>{' '}
+          <code className="font-mono">-cat:hep-ph</code>{' '}
+          <code className="font-mono">author:Name</code>{' '}
+          <code className="font-mono">after:2025-01</code>{' '}
+          <code className="font-mono">is:downloaded</code>
+        </p>
+      )}
 
       <div className="flex flex-wrap items-center justify-between gap-3 pt-1">
         <div className="flex flex-wrap items-center gap-3">
