@@ -1,5 +1,9 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { IconAlertTriangle, IconSearch } from '@tabler/icons-react';
+import {
+  IconAlertTriangle,
+  IconSearch,
+  IconX,
+} from '@tabler/icons-react';
 import type {
   ArxivPaper,
   CatalogueFacet,
@@ -13,6 +17,10 @@ import type {
   PaperSortOrder,
   PassageMatch,
 } from '../server/types.ts';
+import {
+  parseSearchQuery,
+  removeQualifierToken,
+} from '../server/query-parser.ts';
 import {
   fetchCatalogueFacets,
   fetchCatalogues,
@@ -108,8 +116,14 @@ export function App() {
   const [unifiedQueryText, setUnifiedQueryText] = useState('');
   const [debouncedUnifiedQuery, setDebouncedUnifiedQuery] = useState('');
   const [unifiedDownloadedOnly, setUnifiedDownloadedOnly] = useState(false);
+  const [unifiedSort, setUnifiedSort] = useState<PaperSortOrder>('newest');
   const [unifiedPage, setUnifiedPage] = useState(1);
+  const [unifiedPageSize, setUnifiedPageSize] = useState(20);
   const [unifiedNonce, setUnifiedNonce] = useState(0);
+  const parsedUnifiedQuery = useMemo(
+    () => parseSearchQuery(unifiedQueryText),
+    [unifiedQueryText],
+  );
 
   // Active non-arXiv reader item
   const [activeLibraryItem, setActiveLibraryItem] = useState<LibraryItem | null>(null);
@@ -219,8 +233,9 @@ export function App() {
         sources: activeCatalogue === 'all' ? undefined : [activeCatalogue],
         facet: unifiedFacet || undefined,
         downloadedOnly: unifiedDownloadedOnly,
+        sort: unifiedSort,
         page: unifiedPage,
-        pageSize: 20,
+        pageSize: unifiedPageSize,
       },
       controller.signal,
     )
@@ -240,7 +255,9 @@ export function App() {
     debouncedUnifiedQuery,
     unifiedFacet,
     unifiedDownloadedOnly,
+    unifiedSort,
     unifiedPage,
+    unifiedPageSize,
     unifiedNonce,
   ]);
 
@@ -722,9 +739,40 @@ export function App() {
                       value={unifiedQueryText}
                       onChange={(e) => setUnifiedQueryText(e.target.value)}
                       placeholder="Search titles, authors, or qualifiers (source:gutenberg, format:epub,md, lang:en)..."
-                      className="pl-9"
                       aria-label="Search library"
+                      className="pl-9 pr-8"
                     />
+                    {unifiedQueryText && (
+                      <button
+                        type="button"
+                        onClick={() => setUnifiedQueryText('')}
+                        aria-label="Clear library search"
+                        className="absolute right-2 top-1/2 -translate-y-1/2 rounded p-1 text-muted-foreground hover:text-foreground cursor-pointer"
+                      >
+                        <IconX className="size-4" aria-hidden="true" />
+                      </button>
+                    )}
+                  </div>
+                  <div className="flex items-center gap-1.5">
+                    <label
+                      htmlFor="unified-sort-order"
+                      className="text-xs font-medium text-muted-foreground whitespace-nowrap"
+                    >
+                      Sort
+                    </label>
+                    <select
+                      id="unified-sort-order"
+                      value={unifiedSort}
+                      onChange={(e) => {
+                        setUnifiedSort(e.target.value as PaperSortOrder);
+                        setUnifiedPage(1);
+                      }}
+                      className="h-9 rounded-md border border-border-strong bg-surface px-2.5 text-xs text-foreground cursor-pointer"
+                    >
+                      <option value="newest">Latest</option>
+                      <option value="oldest">Oldest</option>
+                      <option value="relevance">Relevance</option>
+                    </select>
                   </div>
                   <label className="inline-flex items-center gap-2 text-xs font-medium text-foreground cursor-pointer">
                     <input
@@ -745,6 +793,41 @@ export function App() {
                     Manage sources
                   </Button>
                 </div>
+                {(parsedUnifiedQuery.tokens.length > 0 || unifiedFacet) && (
+                  <div
+                    aria-label="Active library qualifiers"
+                    className="flex flex-wrap items-center gap-1.5"
+                  >
+                    {parsedUnifiedQuery.tokens.map((tok, idx) => (
+                      <button
+                        key={`${tok.start}-${tok.raw}-${idx}`}
+                        type="button"
+                        onClick={() =>
+                          setUnifiedQueryText(removeQualifierToken(unifiedQueryText, tok))
+                        }
+                        aria-label={`Remove qualifier ${tok.raw}`}
+                        className="inline-flex items-center gap-1 rounded-full border border-primary/30 bg-primary-soft px-2.5 py-0.5 font-mono text-[11px] font-medium text-primary hover:opacity-85 cursor-pointer"
+                      >
+                        <span>{tok.raw}</span>
+                        <IconX className="size-3" aria-hidden="true" />
+                      </button>
+                    ))}
+                    {unifiedFacet && (
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setUnifiedFacet('');
+                          setUnifiedPage(1);
+                        }}
+                        aria-label={`Remove facet filter ${unifiedFacet}`}
+                        className="inline-flex items-center gap-1 rounded-full border border-border-strong bg-background-subtle px-2.5 py-0.5 text-[11px] font-medium text-foreground hover:opacity-85 cursor-pointer"
+                      >
+                        <span>{unifiedFacet}</span>
+                        <IconX className="size-3" aria-hidden="true" />
+                      </button>
+                    )}
+                  </div>
+                )}
               </div>
 
               {unifiedError && (
@@ -784,7 +867,10 @@ export function App() {
                     partial={false}
                     queryTimeMs={unifiedResults.queryTimeMs}
                     onPageChange={setUnifiedPage}
-                    onPageSizeChange={() => setUnifiedPage(1)}
+                    onPageSizeChange={(nextSize) => {
+                      setUnifiedPageSize(nextSize);
+                      setUnifiedPage(1);
+                    }}
                   />
                   <div className={unifiedLoading ? 'opacity-65 grid gap-4 xl:grid-cols-2' : 'grid gap-4 xl:grid-cols-2'}>
                     {unifiedResults.items.map((item) => (
@@ -852,7 +938,10 @@ export function App() {
         highlightQuery={docHighlightQuery}
         onClose={() => setActiveLibraryItem(null)}
         onNotify={announce}
-        onDownloaded={() => {
+        onDownloaded={(updated) => {
+          setActiveLibraryItem((prev) =>
+            prev && prev.canonicalId === updated.canonicalId ? updated : prev,
+          );
           void loadCatalogues();
           setUnifiedNonce((n) => n + 1);
         }}
@@ -878,6 +967,8 @@ export function App() {
           if (downloadedOnly) {
             setQueryNonce((n) => n + 1);
           }
+          void loadCatalogues();
+          setUnifiedNonce((n) => n + 1);
         }}
       />
 

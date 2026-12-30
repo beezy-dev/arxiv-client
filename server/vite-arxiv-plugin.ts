@@ -361,7 +361,13 @@ function createApiMiddleware(
       }
 
       if (req.method === 'POST' && pathname === '/api/personal/sources') {
-        const body = (await readJsonBody(req)) as { path?: string; name?: string };
+        let body: { path?: string; name?: string };
+        try {
+          body = (await readJsonBody(req)) as { path?: string; name?: string };
+        } catch {
+          sendJson(res, 400, { error: 'Invalid JSON request body.' });
+          return;
+        }
         if (!body?.path?.trim()) {
           sendJson(res, 400, { error: 'Missing required field: path' });
           return;
@@ -541,7 +547,16 @@ function createApiMiddleware(
         return;
       }
       const message = error instanceof Error ? error.message : String(error);
-      const statusCode = pathname.startsWith('/api/pdf-download/') ? 502 : 500;
+      const isClientError =
+        message.startsWith('Invalid ') ||
+        message.startsWith('Missing ') ||
+        message.startsWith('Personal library directory not found') ||
+        message.startsWith('Path escapes') ||
+        message.startsWith('Downloads are not supported');
+      const isDownloadRoute =
+        pathname.startsWith('/api/pdf-download/') ||
+        (pathname.startsWith('/api/items/') && pathname.endsWith('/download'));
+      const statusCode = isClientError ? 400 : isDownloadRoute ? 502 : 500;
       sendJson(res, statusCode, { error: message });
     }
   };

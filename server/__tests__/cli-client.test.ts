@@ -65,7 +65,7 @@ describe('cli-client', () => {
       callTool,
     });
     expect(helpCode).toBe(0);
-    expect(out[0]).toContain('Usage: arxiv-client search');
+    expect(out[0]).toContain('Usage: talamasca-library search');
 
     out.length = 0;
     const jsonCode = await runAgentCli(['search', 'quantum', '--json'], {

@@ -271,6 +271,7 @@ export class GutenbergProvider {
 
     const shelfCounts = new Map<string, number>();
     const langCounts = new Map<string, number>();
+    const seenBookIds = new Set<string>();
     let imported = 0;
 
     this.db.exec('BEGIN IMMEDIATE');
@@ -307,11 +308,13 @@ export class GutenbergProvider {
         const cols = rows[i];
         const bookId = (cols[idIdx] ?? '').trim();
         if (!this.isValidBookId(bookId)) continue;
+        if (seenBookIds.has(bookId)) continue;
         const type = (cols[typeIdx] ?? 'Text').trim();
         if (type && type.toLowerCase() !== 'text') continue;
 
         const title = (cols[titleIdx] ?? '').replace(/\s+/g, ' ').trim();
         if (!title) continue;
+        seenBookIds.add(bookId);
         const authors = (cols[authorsIdx] ?? '').replace(/\s+/g, ' ').trim();
         const language = (cols[langIdx] ?? '').trim().toLowerCase();
         const issued = (cols[issuedIdx] ?? '').trim();
@@ -584,20 +587,71 @@ export class GutenbergProvider {
       where.push('gutenberg_books_fts MATCH ?');
       params.push(ftsMatch);
     }
+    const escapeLike = (v: string) => v.replace(/[\\%_]/g, '\\$&');
+    const nonFtsWhere: string[] = [];
+    const nonFtsParams: unknown[] = [];
+
     if (query.facet?.trim()) {
-      where.push('gutenberg_books.bookshelves LIKE ?');
-      params.push(`%${query.facet.trim()}%`);
+      const escaped = escapeLike(query.facet.trim());
+      where.push("gutenberg_books.bookshelves LIKE ? ESCAPE '\\'");
+      params.push(`%${escaped}%`);
+      nonFtsWhere.push("gutenberg_books.bookshelves LIKE ? ESCAPE '\\'");
+      nonFtsParams.push(`%${escaped}%`);
     }
     if (query.language?.trim()) {
-      where.push('gutenberg_books.language LIKE ?');
-      params.push(`%${query.language.trim().toLowerCase()}%`);
+      const escaped = escapeLike(query.language.trim().toLowerCase());
+      where.push("gutenberg_books.language LIKE ? ESCAPE '\\'");
+      params.push(`%${escaped}%`);
+      nonFtsWhere.push("gutenberg_books.language LIKE ? ESCAPE '\\'");
+      nonFtsParams.push(`%${escaped}%`);
+    }
+    if (query.yearMonth?.trim()) {
+      const ym = query.yearMonth.trim();
+      const iso = /^(\d{4})-(\d{2})$/.exec(ym);
+      const yymm = /^(\d{2})(\d{2})$/.exec(ym);
+      let prefix: string | null = null;
+      if (iso) {
+        prefix = `${iso[1]}-${iso[2]}`;
+      } else if (yymm) {
+        const yyyy = Number(yymm[1]) >= 90 ? `19${yymm[1]}` : `20${yymm[1]}`;
+        prefix = `${yyyy}-${yymm[2]}`;
+      }
+      if (prefix) {
+        where.push('gutenberg_books.issued LIKE ?');
+        params.push(`${prefix}%`);
+        nonFtsWhere.push('gutenberg_books.issued LIKE ?');
+        nonFtsParams.push(`${prefix}%`);
+      }
+    }
+    if (query.publishedAfter?.trim()) {
+      const bound = query.publishedAfter.trim().slice(0, 10);
+      where.push('gutenberg_books.issued >= ?');
+      params.push(bound);
+      nonFtsWhere.push('gutenberg_books.issued >= ?');
+      nonFtsParams.push(bound);
+    }
+    if (query.publishedBefore?.trim()) {
+      const bound = query.publishedBefore.trim().slice(0, 10);
+      where.push('gutenberg_books.issued <= ?');
+      params.push(bound);
+      nonFtsWhere.push('gutenberg_books.issued <= ?');
+      nonFtsParams.push(bound);
     }
     if (query.downloadedOnly || query.excludeDownloaded) {
       const dlIds: string[] = [];
+      const allowedFormats =
+        query.formats && query.formats.length > 0
+          ? new Set(query.formats.filter((f) => f === 'epub' || f === 'txt'))
+          : null;
       try {
         for (const entry of readdirSync(this.booksDir)) {
           const m = /^(\d+)\.(epub|txt)$/i.exec(entry);
-          if (m && !dlIds.includes(m[1])) dlIds.push(m[1]);
+          if (!m) continue;
+          const fmt = m[2].toLowerCase() as 'epub' | 'txt';
+          if (query.downloadedOnly && allowedFormats && !allowedFormats.has(fmt)) {
+            continue;
+          }
+          if (!dlIds.includes(m[1])) dlIds.push(m[1]);
         }
       } catch {
         // ignore
@@ -608,9 +662,13 @@ export class GutenbergProvider {
         }
         where.push('gutenberg_books.book_id IN (SELECT value FROM json_each(?))');
         params.push(JSON.stringify(dlIds));
+        nonFtsWhere.push('gutenberg_books.book_id IN (SELECT value FROM json_each(?))');
+        nonFtsParams.push(JSON.stringify(dlIds));
       } else if (dlIds.length > 0) {
         where.push('gutenberg_books.book_id NOT IN (SELECT value FROM json_each(?))');
         params.push(JSON.stringify(dlIds));
+        nonFtsWhere.push('gutenberg_books.book_id NOT IN (SELECT value FROM json_each(?))');
+        nonFtsParams.push(JSON.stringify(dlIds));
       }
     }
 
@@ -621,6 +679,54 @@ export class GutenbergProvider {
       : query.sort === 'oldest'
         ? 'ORDER BY gutenberg_books.issued ASC, gutenberg_books.book_id ASC'
         : 'ORDER BY gutenberg_books.issued DESC, CAST(gutenberg_books.book_id AS INTEGER) ASC';
+
+    if (query.q?.trim()) {
+      const metaRows = this.db
+        .prepare(`SELECT gutenberg_books.* ${fromClause} ${whereClause} ${orderBy} LIMIT 500`)
+        .all(...params) as GutenbergRow[];
+      const seenIds = new Set(metaRows.map((r) => r.book_id));
+      const passageHits = this.passageStore.searchPassages({
+        q: query.q,
+        catalogueId: 'gutenberg',
+        limit: 100,
+      });
+      const extraIds = Array.from(new Set(passageHits.items.map((p) => p.itemId))).filter(
+        (id) => !seenIds.has(id),
+      );
+      const combinedRows = [...metaRows];
+      if (extraIds.length > 0) {
+        const extraWhere = [
+          'gutenberg_books.book_id IN (SELECT value FROM json_each(?))',
+          ...nonFtsWhere,
+        ];
+        const extraRows = this.db
+          .prepare(
+            `SELECT gutenberg_books.* FROM gutenberg_books WHERE ${extraWhere.join(' AND ')}`,
+          )
+          .all(JSON.stringify(extraIds), ...nonFtsParams) as GutenbergRow[];
+        const rowById = new Map(extraRows.map((r) => [r.book_id, r]));
+        for (const id of extraIds) {
+          const row = rowById.get(id);
+          if (row) combinedRows.push(row);
+        }
+      }
+      if (query.sort === 'oldest') {
+        combinedRows.sort((a, b) => a.issued.localeCompare(b.issued));
+      } else if (query.sort === 'newest') {
+        combinedRows.sort((a, b) => b.issued.localeCompare(a.issued));
+      }
+      const total = combinedRows.length;
+      const sliced = combinedRows.slice(offset, offset + pageSize);
+      const items = sliced.map((row) => this.rowToLibraryItem(row));
+      return {
+        items,
+        page,
+        pageSize,
+        total,
+        hasMore: offset + items.length < total,
+        queryTimeMs: Date.now() - start,
+      };
+    }
 
     const total = Number(
       (

@@ -74,9 +74,9 @@ export function getMimeType(urlPath: string): string {
 
 export function getHelpText(): string {
   return [
-    'arXiv Catalogue Client (Standalone)',
+    'Talamasca Library (Standalone)',
     '',
-    'Usage: arxiv-client [options]',
+    'Usage: talamasca-library [options]  (alias: arxiv-client)',
     '',
     'Options:',
     '  --metadata <path>   Path to arxiv-metadata-oai-snapshot.json',
@@ -90,7 +90,7 @@ export function getHelpText(): string {
     '  -h, --help          Show this help message',
     '',
     'Environment variables:',
-    '  ARXIV_METADATA_PATH, ARXIV_CACHE_DIR, ARXIV_PDF_DIR, PORT',
+    '  ARXIV_METADATA_PATH, TALAMASCA_CACHE_DIR, ARXIV_CACHE_DIR, ARXIV_PDF_DIR, PORT',
   ].join('\n');
 }
 
@@ -109,7 +109,7 @@ export function parseCliArgs(
   const fileExists = options.fileExists ?? existsSync;
 
   let metadataPath = env.ARXIV_METADATA_PATH;
-  let cacheDir = env.ARXIV_CACHE_DIR;
+  let cacheDir = env.TALAMASCA_CACHE_DIR ?? env.ARXIV_CACHE_DIR;
   let localPdfDir = env.ARXIV_PDF_DIR;
   let host = '127.0.0.1';
   const envPort = env.PORT !== undefined ? Number(env.PORT) : 0;
@@ -542,7 +542,12 @@ export function createStandaloneFetchHandler(
         }
 
         if (method === 'POST' && pathname === '/api/personal/sources') {
-          const body = (await request.json()) as { path?: string; name?: string };
+          let body: { path?: string; name?: string };
+          try {
+            body = (await request.json()) as { path?: string; name?: string };
+          } catch {
+            return jsonResponse({ error: 'Invalid JSON request body.' }, 400);
+          }
           if (!body?.path?.trim()) {
             return jsonResponse({ error: 'Missing required field: path' }, 400);
           }
@@ -703,7 +708,16 @@ export function createStandaloneFetchHandler(
           return jsonResponse({ error: error.message }, 400);
         }
         const message = error instanceof Error ? error.message : String(error);
-        const statusCode = pathname.startsWith('/api/pdf-download/') ? 502 : 500;
+        const isClientError =
+          message.startsWith('Invalid ') ||
+          message.startsWith('Missing ') ||
+          message.startsWith('Personal library directory not found') ||
+          message.startsWith('Path escapes') ||
+          message.startsWith('Downloads are not supported');
+        const isDownloadRoute =
+          pathname.startsWith('/api/pdf-download/') ||
+          (pathname.startsWith('/api/items/') && pathname.endsWith('/download'));
+        const statusCode = isClientError ? 400 : isDownloadRoute ? 502 : 500;
         return jsonResponse({ error: message }, statusCode);
       }
     }

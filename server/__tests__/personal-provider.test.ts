@@ -1,4 +1,4 @@
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
@@ -75,5 +75,30 @@ describe('personal-provider', () => {
     // Removing source clears remaining items
     expect(provider.removeSource(source.id)).toBe(true);
     expect(provider.getSummary().itemCount).toBe(0);
+  });
+
+  it('merges body-only passage matches, filters dates, and blocks symlinks', async () => {
+    const outsideDir = path.join(tempDir, 'outside');
+    mkdirSync(outsideDir, { recursive: true });
+    const secretFile = path.join(outsideDir, 'secret.txt');
+    writeFileSync(secretFile, 'top secret outside file', 'utf8');
+
+    const longBody = `${'Introductory context line. '.repeat(25)}Zirconium resonance signature uniquely buried in body.`;
+    writeFileSync(path.join(notesDir, 'deep.md'), `# Boring Title\n\n${longBody}`, 'utf8');
+    symlinkSync(secretFile, path.join(notesDir, 'escape-link.txt'));
+
+    const { scan } = await provider.addSource(notesDir, 'Vault');
+    expect(scan.scanned).toBe(1);
+
+    // Phrase only appears in passage index, past the 260-char summary truncation
+    const deepHit = provider.queryItems({ q: 'Zirconium' });
+    expect(deepHit.total).toBe(1);
+    expect(deepHit.items[0].title).toBe('Boring Title');
+
+    const today = new Date().toISOString().slice(0, 10);
+    const ym = today.slice(0, 7);
+    expect(provider.queryItems({ publishedAfter: today }).total).toBe(1);
+    expect(provider.queryItems({ publishedBefore: '2000-01-01' }).total).toBe(0);
+    expect(provider.queryItems({ yearMonth: ym }).total).toBe(1);
   });
 });

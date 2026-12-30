@@ -49,14 +49,14 @@ export function suggestClosest(
 
 export function getCliHelpText(): string {
   const lines = [
-    'arXiv Catalogue Client — Server & Agent CLI',
+    'Talamasca Library — Server & Agent CLI (alias: arxiv-client)',
     '',
     'Usage:',
-    '  arxiv-client [serve options]           Start local web app & API',
-    '  arxiv-client <command> [options]       Run an agent/search tool',
-    '  arxiv-client mcp                       Run stdio MCP server',
-    '  arxiv-client skill                     Print SKILL.md',
-    '  arxiv-client tools                     List available tools',
+    '  talamasca-library [serve options]           Start local web app & API',
+    '  talamasca-library <command> [options]       Run an agent/search tool',
+    '  talamasca-library mcp                       Run stdio MCP server',
+    '  talamasca-library skill                     Print SKILL.md',
+    '  talamasca-library tools                     List available tools',
     '',
     'Commands:',
     ...AGENT_TOOLS.map(
@@ -81,7 +81,7 @@ export function getToolHelpText(tool: AgentToolDefinition): string {
     ? ` [<${tool.positionalArg}>]`
     : '';
   const lines = [
-    `Usage: arxiv-client ${tool.cliAlias}${positional} [options]`,
+    `Usage: talamasca-library ${tool.cliAlias}${positional} [options]`,
     '',
     tool.description,
     '',
@@ -104,7 +104,7 @@ export function getToolHelpText(tool: AgentToolDefinition): string {
   if (tool.examples.length > 0) {
     lines.push('', 'Examples:');
     for (const ex of tool.examples) {
-      const parts = [`arxiv-client ${tool.cliAlias}`];
+      const parts = [`talamasca-library ${tool.cliAlias}`];
       for (const [k, v] of Object.entries(ex.args)) {
         if (k === tool.positionalArg) {
           parts.push(JSON.stringify(String(v)));
@@ -466,7 +466,7 @@ export async function runAgentCli(
     ];
     const hint = suggestClosest(cmd, allNames);
     stderr(
-      `Unknown command '${cmd}'.${hint ? ` Did you mean '${hint}'?` : ''}\nRun 'arxiv-client --help' for usage.`,
+      `Unknown command '${cmd}'.${hint ? ` Did you mean '${hint}'?` : ''}\nRun 'talamasca-library --help' for usage.`,
     );
     return 1;
   }

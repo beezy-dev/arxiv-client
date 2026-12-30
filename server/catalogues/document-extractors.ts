@@ -34,11 +34,15 @@ function decodeHtmlEntities(input: string): string {
     .replace(/&rdquo;|&ldquo;/gi, '"')
     .replace(/&#x([0-9a-fA-F]+);/g, (_m, hex) => {
       const code = Number.parseInt(hex, 16);
-      return Number.isFinite(code) ? String.fromCodePoint(code) : '';
+      return Number.isFinite(code) && code >= 0 && code <= 0x10ffff
+        ? String.fromCodePoint(code)
+        : '';
     })
     .replace(/&#(\d+);/g, (_m, dec) => {
       const code = Number.parseInt(dec, 10);
-      return Number.isFinite(code) ? String.fromCodePoint(code) : '';
+      return Number.isFinite(code) && code >= 0 && code <= 0x10ffff
+        ? String.fromCodePoint(code)
+        : '';
     });
 }
 
@@ -220,7 +224,12 @@ export function extractEpubDocument(buffer: Uint8Array): ExtractedDocument {
     if (!item) continue;
     if (item.mediaType && !/html|xml/i.test(item.mediaType)) continue;
     const resolved = opfDir === '.' ? item.href : path.posix.normalize(path.posix.join(opfDir, item.href));
-    const decodedResolved = decodeURIComponent(resolved);
+    let decodedResolved = resolved;
+    try {
+      decodedResolved = decodeURIComponent(resolved);
+    } catch {
+      decodedResolved = resolved;
+    }
     const bytes = entries.get(resolved) ?? entries.get(decodedResolved);
     if (!bytes) continue;
 
@@ -266,17 +275,41 @@ function parseFrontmatter(raw: string): {
   if (!normalized.startsWith('---\n')) {
     return { meta: {}, tags: [], body: normalized };
   }
-  const endIdx = normalized.indexOf('\n---\n', 4);
+  let endIdx = normalized.indexOf('\n---\n', 4);
+  let bodyStart = endIdx === -1 ? -1 : endIdx + 5;
+  if (endIdx === -1 && normalized.endsWith('\n---')) {
+    endIdx = normalized.length - 4;
+    bodyStart = normalized.length;
+  } else if (endIdx === -1 && normalized.trimEnd().endsWith('\n---')) {
+    const trimmedLen = normalized.trimEnd().length;
+    endIdx = trimmedLen - 4;
+    bodyStart = trimmedLen;
+  }
   if (endIdx === -1) {
     return { meta: {}, tags: [], body: normalized };
   }
   const header = normalized.slice(4, endIdx);
-  const body = normalized.slice(endIdx + 5);
+  const body = normalized.slice(bodyStart);
   const meta: Record<string, string> = {};
   let tags: string[] = [];
+  let inTagsList = false;
 
-  for (const line of header.split('\n')) {
-    const m = /^([a-zA-Z0-9_-]+):\s*(.*)$/.exec(line.trim());
+  for (const rawLine of header.split('\n')) {
+    const trimmed = rawLine.trim();
+    if (inTagsList) {
+      const listMatch = /^-\s+(.*)$/.exec(trimmed);
+      if (listMatch) {
+        const tagVal = listMatch[1].trim().replace(/^['"]|['"]$/g, '');
+        if (tagVal) tags.push(tagVal);
+        continue;
+      }
+      if (trimmed) {
+        inTagsList = false;
+      } else {
+        continue;
+      }
+    }
+    const m = /^([a-zA-Z0-9_-]+):\s*(.*)$/.exec(trimmed);
     if (!m) continue;
     const key = m[1].toLowerCase();
     let val = m[2].trim();
@@ -284,11 +317,15 @@ function parseFrontmatter(raw: string): {
       val = val.slice(1, -1);
     }
     if (key === 'tags') {
-      const cleaned = val.replace(/^\[|\]$/g, '');
-      tags = cleaned
-        .split(',')
-        .map((t) => t.trim().replace(/^['"]|['"]$/g, ''))
-        .filter(Boolean);
+      if (!val) {
+        inTagsList = true;
+      } else {
+        const cleaned = val.replace(/^\[|\]$/g, '');
+        tags = cleaned
+          .split(',')
+          .map((t) => t.trim().replace(/^['"]|['"]$/g, ''))
+          .filter(Boolean);
+      }
     } else {
       meta[key] = val;
     }

@@ -74,5 +74,63 @@ describe('DocumentReaderDialog', () => {
 
     await user.click(screen.getByRole('button', { name: 'Next section' }));
     expect(screen.getByRole('heading', { level: 1, name: 'Chapter II' })).toBeInTheDocument();
+
+    // Jump back via section selector
+    await user.selectOptions(screen.getByLabelText('Jump to section'), '1');
+    expect(screen.getByRole('heading', { level: 1, name: 'Chapter I' })).toBeInTheDocument();
+  });
+
+  it('fetches content with ?version=txt after downloading Plain Text', async () => {
+    const fetchSpy = vi
+      .spyOn(globalThis, 'fetch')
+      .mockResolvedValueOnce(
+        new Response(JSON.stringify({ id: '1342', format: 'txt', sizeBytes: 512 }), {
+          status: 200,
+          headers: { 'content-type': 'application/json' },
+        }),
+      )
+      .mockResolvedValueOnce(
+        new Response(
+          JSON.stringify({
+            catalogueId: 'gutenberg',
+            itemId: '1342',
+            canonicalId: 'gutenberg:1342',
+            version: 'txt',
+            pageCount: 1,
+            pages: [{ pageNum: 1, markdown: '# Plain Chapter', charCount: 15, lowText: false, hasImages: false }],
+            fullMarkdown: '# Plain Chapter',
+          }),
+          { status: 200, headers: { 'content-type': 'application/json' } },
+        ),
+      );
+
+    const user = userEvent.setup();
+    render(
+      <DocumentReaderDialog
+        item={{
+          catalogueId: 'gutenberg',
+          id: '1342',
+          canonicalId: 'gutenberg:1342',
+          title: 'Pride and Prejudice',
+          authors: 'Jane Austen',
+          summary: 'Classic novel.',
+          tags: ['Literature'],
+          format: 'epub',
+          availableFormats: ['epub', 'txt'],
+          downloaded: false,
+        }}
+        onClose={vi.fn()}
+        onNotify={vi.fn()}
+      />,
+    );
+
+    await user.click(screen.getByRole('button', { name: /Download Plain Text/i }));
+    await waitFor(() => {
+      expect(screen.getByRole('heading', { level: 1, name: 'Plain Chapter' })).toBeInTheDocument();
+    });
+    expect(fetchSpy).toHaveBeenCalledWith(
+      '/api/items/gutenberg/1342/content?version=txt',
+      expect.anything(),
+    );
   });
 });

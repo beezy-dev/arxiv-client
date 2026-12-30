@@ -55,10 +55,12 @@ export function DocumentReaderDialog({
   const [error, setError] = useState<string | null>(null);
   const [downloadingFormat, setDownloadingFormat] = useState<'epub' | 'txt' | null>(null);
   const [downloadedState, setDownloadedState] = useState(false);
+  const [activeVersion, setActiveVersion] = useState<string | undefined>(undefined);
   const [sectionNum, setSectionNum] = useState(initialSection);
   const [scope, setScope] = useState<'section' | 'all'>('section');
   const [pdfView, setPdfView] = useState<PersonalPdfView>('markdown');
   const [pdfDoc, setPdfDoc] = useState<pdfjsLib.PDFDocumentProxy | null>(null);
+  const [pdfError, setPdfError] = useState<string | null>(null);
   const [copied, setCopied] = useState(false);
 
   const isPersonalPdf = Boolean(
@@ -84,20 +86,24 @@ export function DocumentReaderDialog({
     }
   }, [item]);
 
+  const canonicalId = item?.canonicalId ?? null;
   useEffect(() => {
     if (!item) return;
     setDownloadedState(item.downloaded);
+    setActiveVersion(item.downloaded ? item.version : undefined);
     setSectionNum(initialSection && initialSection >= 1 ? initialSection : 1);
     setScope('section');
     setError(null);
     setDoc(null);
     setPdfDoc(null);
+    setPdfError(null);
     setPdfView(
       item.catalogueId === 'personal' && item.format === 'pdf'
         ? 'side-by-side'
         : 'markdown',
     );
-  }, [item, initialSection]);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [canonicalId, initialSection]);
 
   useEffect(() => {
     if (!item || !isAvailable) {
@@ -109,7 +115,7 @@ export function DocumentReaderDialog({
     setLoading(true);
     setError(null);
 
-    fetchItemContent(item.catalogueId, item.id, undefined, controller.signal)
+    fetchItemContent(item.catalogueId, item.id, activeVersion, controller.signal)
       .then((res) => {
         setDoc(res);
         setSectionNum((prev) =>
@@ -124,7 +130,7 @@ export function DocumentReaderDialog({
       });
 
     return () => controller.abort();
-  }, [item, isAvailable]);
+  }, [item?.catalogueId, item?.id, activeVersion, isAvailable]);
 
   useEffect(() => {
     if (!item || !isPersonalPdf || pdfView === 'markdown') {
@@ -132,6 +138,7 @@ export function DocumentReaderDialog({
     }
     let cancelled = false;
     let loaded: pdfjsLib.PDFDocumentProxy | null = null;
+    setPdfError(null);
     const rawUrl = `/api/items/personal/${encodeArxivIdForPath(item.id)}/raw`;
     const task = pdfjsLib.getDocument({ url: rawUrl, withCredentials: false });
     task.promise
@@ -143,8 +150,12 @@ export function DocumentReaderDialog({
         loaded = proxy;
         setPdfDoc(proxy);
       })
-      .catch(() => {
-        // leave Markdown view available even if PDF canvas fails
+      .catch((err) => {
+        if (!cancelled) {
+          setPdfError(
+            err instanceof Error ? err.message : 'Failed to render PDF preview.',
+          );
+        }
       });
 
     return () => {
@@ -186,8 +197,9 @@ export function DocumentReaderDialog({
     setError(null);
     try {
       await downloadLibraryItem(item.catalogueId, item.id, { format });
+      setActiveVersion(format);
       setDownloadedState(true);
-      onDownloaded?.({ ...item, downloaded: true, format });
+      onDownloaded?.({ ...item, downloaded: true, format, version: format });
       onNotify(`Downloaded "${item.title}" (${format.toUpperCase()}) locally.`);
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Download failed.');
@@ -195,6 +207,8 @@ export function DocumentReaderDialog({
       setDownloadingFormat(null);
     }
   };
+
+  const totalSections = doc?.pageCount ?? pdfDoc?.numPages ?? 0;
 
   const currentPage = useMemo(() => {
     if (!doc) return null;
@@ -371,7 +385,7 @@ export function DocumentReaderDialog({
             </div>
           ) : (
             <div className="flex flex-1 flex-col min-h-0">
-              {doc && (
+              {totalSections > 0 && (
                 <div className="flex flex-wrap items-center justify-between gap-2 border-b border-border bg-surface px-4 py-2 text-xs">
                   <div className="flex flex-wrap items-center gap-1.5">
                     <Button
@@ -384,17 +398,31 @@ export function DocumentReaderDialog({
                       <IconChevronLeft className="size-4" aria-hidden="true" />
                     </Button>
                     <span className="font-mono text-muted-foreground px-1">
-                      {isPersonalPdf ? 'Page' : 'Section'} {sectionNum} / {doc.pageCount}
+                      {isPersonalPdf ? 'Page' : 'Section'} {sectionNum} / {totalSections}
                     </span>
                     <Button
                       size="icon"
                       variant="outline"
-                      disabled={sectionNum >= doc.pageCount}
-                      onClick={() => setSectionNum((s) => Math.min(doc.pageCount, s + 1))}
+                      disabled={sectionNum >= totalSections}
+                      onClick={() => setSectionNum((s) => Math.min(totalSections, s + 1))}
                       aria-label="Next section"
                     >
                       <IconChevronRight className="size-4" aria-hidden="true" />
                     </Button>
+                    {totalSections > 1 && (
+                      <select
+                        aria-label={`Jump to ${isPersonalPdf ? 'page' : 'section'}`}
+                        value={sectionNum}
+                        onChange={(e) => setSectionNum(Number(e.target.value))}
+                        className="h-7 rounded border border-border-strong bg-surface px-1.5 font-mono text-[11px] text-foreground cursor-pointer"
+                      >
+                        {Array.from({ length: totalSections }, (_, idx) => idx + 1).map((n) => (
+                          <option key={n} value={n}>
+                            {isPersonalPdf ? `Page ${n}` : `Section ${n}`}
+                          </option>
+                        ))}
+                      </select>
+                    )}
                   </div>
 
                   <div className="flex items-center gap-2">
@@ -449,7 +477,12 @@ export function DocumentReaderDialog({
                 )}
               >
                 {isPersonalPdf && pdfView !== 'markdown' && (
-                  <div className="flex justify-center overflow-auto">
+                  <div className="flex flex-col items-center gap-2 overflow-auto">
+                    {pdfError && (
+                      <div role="alert" className="w-full rounded-lg border border-warning/30 bg-warning-soft p-2.5 text-xs text-warning">
+                        {pdfError}
+                      </div>
+                    )}
                     <canvas
                       ref={canvasRef}
                       aria-label={`PDF page ${sectionNum} of ${item.title}`}

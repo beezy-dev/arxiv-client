@@ -4,6 +4,7 @@ import path from 'node:path';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { CatalogService } from '../catalog-service.ts';
 import { LibraryHub } from '../catalogues/library-hub.ts';
+import { handleMcpMessage } from '../mcp-server.ts';
 import { createStandaloneFetchHandler } from '../standalone-handler.ts';
 
 describe('library-hub and multi-catalogue API', () => {
@@ -127,5 +128,78 @@ describe('library-hub and multi-catalogue API', () => {
     expect(syncRes.status).toBe(200);
     const syncBody = (await syncRes.json()) as { imported: number };
     expect(syncBody.imported).toBe(1);
+
+    // Invalid JSON on POST /api/personal/sources returns 400
+    const badJsonRes = await handler(
+      new Request('http://127.0.0.1/api/personal/sources', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: '{not-json',
+      }),
+    );
+    expect(badJsonRes.status).toBe(400);
+
+    // Missing directory returns 400
+    const missingDirRes = await handler(
+      new Request('http://127.0.0.1/api/personal/sources', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ path: path.join(tempDir, 'does-not-exist') }),
+      }),
+    );
+    expect(missingDirRes.status).toBe(400);
+  });
+
+  it('interleaves search results round-robin and supports get_item / read_item_section tools', async () => {
+    // Add 3 more Gutenberg books matching "quantum" so one source has multiple hits
+    writeFileSync(
+      csvPath,
+      [
+        'Text#,Type,Issued,Title,Language,Authors,Subjects,LoCC,Bookshelves',
+        '42,Text,2000-01-01,"Quantum Tales One",en,"Classic Author","Science Fiction",PZ,"Sci-Fi"',
+        '43,Text,2000-01-02,"Quantum Tales Two",en,"Classic Author","Science Fiction",PZ,"Sci-Fi"',
+        '44,Text,2000-01-03,"Quantum Tales Three",en,"Classic Author","Science Fiction",PZ,"Sci-Fi"',
+      ].join('\n'),
+      'utf8',
+    );
+    hub.gutenberg.importCatalogCsvFile(csvPath);
+
+    const page1 = await hub.queryItems({ q: 'quantum', sort: 'relevance', page: 1, pageSize: 3 });
+    expect(page1.items.length).toBe(3);
+    // Round-robin puts one hit from each of the 3 catalogues on page 1
+    expect(new Set(page1.items.map((i) => i.catalogueId)).size).toBe(3);
+
+    const page2 = await hub.queryItems({ q: 'quantum', sort: 'relevance', page: 2, pageSize: 3 });
+    expect(page2.items.length).toBe(2);
+    expect(page2.items.every((i) => i.catalogueId === 'gutenberg')).toBe(true);
+
+    const ctx = { service, hub, localPdfDir: service.localPdfDir };
+    const itemResp = await handleMcpMessage(
+      {
+        jsonrpc: '2.0',
+        id: 'item-1',
+        method: 'tools/call',
+        params: { name: 'get_item', arguments: { catalogue: 'gutenberg', id: '42' } },
+      },
+      ctx,
+    );
+    expect((itemResp?.result as { isError: boolean }).isError).toBe(false);
+    expect((itemResp?.result as { content: Array<{ text: string }> }).content[0].text).toContain('Quantum Tales One');
+
+    const personalItem = (await hub.personal.queryItems({})).items[0];
+    const sectionResp = await handleMcpMessage(
+      {
+        jsonrpc: '2.0',
+        id: 'sec-1',
+        method: 'tools/call',
+        params: {
+          name: 'read_item_section',
+          arguments: { catalogue: 'personal', id: personalItem.id, section: 1 },
+        },
+      },
+      ctx,
+    );
+    expect((sectionResp?.result as { isError: boolean }).isError).toBe(false);
+    expect((sectionResp?.result as { content: Array<{ text: string }> }).content[0].text).toContain('quantum mystery');
   });
 });

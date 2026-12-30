@@ -78,5 +78,26 @@ describe('gutenberg-provider', () => {
 
     const content = await provider.getBookContent('1661', 'txt');
     expect(content?.pages[0].markdown).toContain('amber locket');
+
+    // Body-only passage search finds downloaded book even though "amber locket" is absent from metadata
+    const bodyHit = provider.queryItems({ q: 'amber locket' });
+    expect(bodyHit.total).toBe(1);
+    expect(bodyHit.items[0].canonicalId).toBe('gutenberg:1661');
+
+    // Date bounds & format-filtered downloadedOnly
+    expect(provider.queryItems({ publishedAfter: '1999-01-01' }).total).toBe(1);
+    expect(provider.queryItems({ publishedBefore: '1998-12-31' }).total).toBe(1);
+    expect(provider.queryItems({ yearMonth: '1999-03' }).total).toBe(1);
+    expect(provider.queryItems({ downloadedOnly: true, formats: ['epub'] }).total).toBe(0);
+    expect(provider.queryItems({ downloadedOnly: true, formats: ['txt'] }).total).toBe(1);
+
+    // Duplicate book_id rows in CSV are deduplicated to keep FTS rowid 1:1
+    const dupCsv = [
+      'Text#,Type,Issued,Title,Language,Authors,Subjects,LoCC,Bookshelves',
+      '99,Text,2001-01-01,"First Copy",en,"Author A","Sci-Fi",PZ,"Classics"',
+      '99,Text,2001-01-01,"Duplicate Copy",en,"Author A","Sci-Fi",PZ,"Classics"',
+    ].join('\n');
+    expect(provider.importCatalogCsvText(dupCsv)).toBe(1);
+    expect(provider.getSummary().itemCount).toBe(1);
   });
 });

@@ -73,11 +73,11 @@ export async function handleMcpMessage(
           tools: {},
         },
         serverInfo: {
-          name: 'arxiv-client',
+          name: 'talamasca-library',
           version: '0.1.0',
         },
         instructions:
-          'Search the local arXiv metadata catalogue, inspect full metadata, explicitly download PDFs to local storage, and read local PDF pages. Read tools never download from the network automatically.',
+          'Search across arXiv, Project Gutenberg, and Personal Library catalogues, inspect metadata, explicitly download items to local storage, search indexed passages, and read local document sections. Read tools never download from the network automatically.',
       },
     };
   }

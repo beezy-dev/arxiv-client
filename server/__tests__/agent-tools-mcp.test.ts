@@ -234,7 +234,7 @@ describe('agent-tools, SKILL.md, and MCP server', () => {
       { jsonrpc: '2.0', id: 1, method: 'initialize', params: { protocolVersion: '2025-03-26' } },
       ctx,
     );
-    expect((init?.result as { serverInfo: { name: string } }).serverInfo.name).toBe('arxiv-client');
+    expect((init?.result as { serverInfo: { name: string } }).serverInfo.name).toBe('talamasca-library');
 
     const notif = await handleMcpMessage(
       { jsonrpc: '2.0', method: 'notifications/initialized' },

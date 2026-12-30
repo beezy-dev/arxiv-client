@@ -165,4 +165,39 @@ describe('document-extractors and zip-reader', () => {
     expect(htmlDoc.title).toBe('Web Note');
     expect(htmlDoc.pages[0].markdown).toContain('# Hello');
   });
+
+  it('handles out-of-range entities, multiline YAML tags, EOF frontmatter, and corrupt ZIPs', () => {
+    expect(htmlToMarkdown('<p>Valid &#65; bad &#99999999; hex &#x110000;</p>')).toContain('Valid A bad');
+
+    const mdMultiline = [
+      '---',
+      'title: Multiline Note',
+      'tags:',
+      '  - quantum',
+      '  - archive',
+      '---',
+      'Body text here.',
+    ].join('\n');
+    const parsedMulti = extractMarkdownDocument(mdMultiline, 'fallback');
+    expect(parsedMulti.title).toBe('Multiline Note');
+    expect(parsedMulti.tags).toEqual(['quantum', 'archive']);
+
+    const mdEof = '---\ntitle: Empty Body\ntags: [eof]\n---';
+    const parsedEof = extractMarkdownDocument(mdEof, 'fallback');
+    expect(parsedEof.title).toBe('Empty Body');
+    expect(parsedEof.tags).toEqual(['eof']);
+
+    // Windows backslash entry name normalization
+    const winZip = buildStoredZip([{ name: 'META-INF\\container.xml', content: '<c/>' }]);
+    expect(readZipEntries(winZip).has('META-INF/container.xml')).toBe(true);
+
+    // Corrupt EOCD rejected
+    expect(() => readZipEntries(new Uint8Array([1, 2, 3, 4]))).toThrow(/EOCD|End-of-Central-Directory/i);
+
+    // ZIP64 entry count rejected
+    const zip64 = Buffer.alloc(22);
+    zip64.writeUInt32LE(0x06054b50, 0);
+    zip64.writeUInt16LE(0xffff, 10);
+    expect(() => readZipEntries(new Uint8Array(zip64))).toThrow(/ZIP64/i);
+  });
 });

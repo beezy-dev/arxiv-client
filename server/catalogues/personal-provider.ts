@@ -4,6 +4,7 @@ import {
   mkdirSync,
   readdirSync,
   readFileSync,
+  realpathSync,
   statSync,
   writeFileSync,
   type Stats,
@@ -213,16 +214,30 @@ export class PersonalProvider {
     );
     const deleteRow = this.db.prepare('DELETE FROM personal_files WHERE item_id = ?');
 
+    this.db.exec('BEGIN IMMEDIATE');
+    try {
+      for (const row of rows) {
+        deleteFts.run(
+          Number(row.rowid),
+          row.item_id,
+          row.title,
+          row.authors,
+          row.summary,
+          row.tags,
+        );
+        deleteRow.run(row.item_id);
+      }
+      this.db.exec('COMMIT');
+    } catch (err) {
+      try {
+        this.db.exec('ROLLBACK');
+      } catch {
+        // ignore rollback error
+      }
+      throw err;
+    }
+
     for (const row of rows) {
-      deleteFts.run(
-        Number(row.rowid),
-        row.item_id,
-        row.title,
-        row.authors,
-        row.summary,
-        row.tags,
-      );
-      deleteRow.run(row.item_id);
       this.passageStore.deleteDocument('personal', row.item_id);
     }
 
@@ -238,6 +253,7 @@ export class PersonalProvider {
     }
     for (const entry of entries) {
       if (entry.name.startsWith('.') || entry.name.includes('.tmp-')) continue;
+      if (entry.isSymbolicLink()) continue;
       const fullPath = path.join(currentDir, entry.name);
       if (entry.isDirectory()) {
         if (!SKIP_DIRS.has(entry.name)) {
@@ -443,13 +459,16 @@ export class PersonalProvider {
       tags: string;
     }>;
 
-    for (const row of storedRows) {
-      if (!seenIds.has(row.item_id)) {
-        this.db
-          .prepare(
-            "INSERT INTO personal_files_fts(personal_files_fts, rowid, item_id, title, authors, summary, tags) VALUES('delete', ?, ?, ?, ?, ?, ?)",
-          )
-          .run(
+    const staleRows = storedRows.filter((row) => !seenIds.has(row.item_id));
+    if (staleRows.length > 0) {
+      const deleteFts = this.db.prepare(
+        "INSERT INTO personal_files_fts(personal_files_fts, rowid, item_id, title, authors, summary, tags) VALUES('delete', ?, ?, ?, ?, ?, ?)",
+      );
+      const deleteRow = this.db.prepare('DELETE FROM personal_files WHERE item_id = ?');
+      this.db.exec('BEGIN IMMEDIATE');
+      try {
+        for (const row of staleRows) {
+          deleteFts.run(
             Number(row.rowid),
             row.item_id,
             row.title,
@@ -457,7 +476,18 @@ export class PersonalProvider {
             row.summary,
             row.tags,
           );
-        this.db.prepare('DELETE FROM personal_files WHERE item_id = ?').run(row.item_id);
+          deleteRow.run(row.item_id);
+        }
+        this.db.exec('COMMIT');
+      } catch (err) {
+        try {
+          this.db.exec('ROLLBACK');
+        } catch {
+          // ignore rollback error
+        }
+        throw err;
+      }
+      for (const row of staleRows) {
         this.passageStore.deleteDocument('personal', row.item_id);
         removed += 1;
       }
@@ -484,7 +514,12 @@ export class PersonalProvider {
       throw new Error(`Path escapes configured source root: ${itemId}`);
     }
     if (!existsSync(resolved)) return null;
-    return { absPath: resolved, format: row.format };
+    const realRoot = realpathSync(root);
+    const realTarget = realpathSync(resolved);
+    if (realTarget !== realRoot && !realTarget.startsWith(`${realRoot}${path.sep}`)) {
+      throw new Error(`Path escapes configured source root: ${itemId}`);
+    }
+    return { absPath: realTarget, format: row.format };
   }
 
   async readRawFile(itemId: string): Promise<{ buffer: Uint8Array; format: ItemFormat; fileName: string } | null> {
@@ -621,6 +656,66 @@ export class PersonalProvider {
       params.push(`%${query.language.trim().toLowerCase()}%`);
     }
 
+    if (query.yearMonth?.trim()) {
+      const ym = query.yearMonth.trim();
+      const iso = /^(\d{4})-(\d{2})$/.exec(ym);
+      const yymm = /^(\d{2})(\d{2})$/.exec(ym);
+      if (iso) {
+        where.push('personal_files.updated_date LIKE ?');
+        params.push(`${iso[1]}-${iso[2]}%`);
+      } else if (yymm) {
+        const yyyy = Number(yymm[1]) >= 90 ? `19${yymm[1]}` : `20${yymm[1]}`;
+        where.push('personal_files.updated_date LIKE ?');
+        params.push(`${yyyy}-${yymm[2]}%`);
+      }
+    }
+    if (query.publishedAfter?.trim()) {
+      where.push('personal_files.updated_date >= ?');
+      params.push(query.publishedAfter.trim().slice(0, 10));
+    }
+    if (query.publishedBefore?.trim()) {
+      where.push('personal_files.updated_date <= ?');
+      params.push(query.publishedBefore.trim().slice(0, 10));
+    }
+
+    const escapeLike = (v: string) => v.replace(/[\\%_]/g, '\\$&');
+    const nonFtsWhere: string[] = [];
+    const nonFtsParams: unknown[] = [];
+    if (query.formats && query.formats.length > 0) {
+      nonFtsWhere.push('personal_files.format IN (SELECT value FROM json_each(?))');
+      nonFtsParams.push(JSON.stringify(query.formats));
+    }
+    if (query.facet?.trim()) {
+      const f = query.facet.trim();
+      nonFtsWhere.push("(personal_files.format = ? OR personal_files.source_id = ? OR personal_files.tags LIKE ? ESCAPE '\\')");
+      nonFtsParams.push(f.toLowerCase(), f, `%${escapeLike(f)}%`);
+    }
+    if (query.language?.trim()) {
+      nonFtsWhere.push("personal_files.language LIKE ? ESCAPE '\\'");
+      nonFtsParams.push(`%${escapeLike(query.language.trim().toLowerCase())}%`);
+    }
+    if (query.yearMonth?.trim()) {
+      const ym = query.yearMonth.trim();
+      const iso = /^(\d{4})-(\d{2})$/.exec(ym);
+      const yymm = /^(\d{2})(\d{2})$/.exec(ym);
+      if (iso) {
+        nonFtsWhere.push('personal_files.updated_date LIKE ?');
+        nonFtsParams.push(`${iso[1]}-${iso[2]}%`);
+      } else if (yymm) {
+        const yyyy = Number(yymm[1]) >= 90 ? `19${yymm[1]}` : `20${yymm[1]}`;
+        nonFtsWhere.push('personal_files.updated_date LIKE ?');
+        nonFtsParams.push(`${yyyy}-${yymm[2]}%`);
+      }
+    }
+    if (query.publishedAfter?.trim()) {
+      nonFtsWhere.push('personal_files.updated_date >= ?');
+      nonFtsParams.push(query.publishedAfter.trim().slice(0, 10));
+    }
+    if (query.publishedBefore?.trim()) {
+      nonFtsWhere.push('personal_files.updated_date <= ?');
+      nonFtsParams.push(query.publishedBefore.trim().slice(0, 10));
+    }
+
     const fromClause = `FROM personal_files ${joins.join(' ')}`;
     const whereClause = where.length > 0 ? `WHERE ${where.join(' AND ')}` : '';
     const orderBy = ftsMatch
@@ -628,6 +723,54 @@ export class PersonalProvider {
       : query.sort === 'oldest'
         ? 'ORDER BY personal_files.updated_date ASC, personal_files.title ASC'
         : 'ORDER BY personal_files.updated_date DESC, personal_files.title ASC';
+
+    if (query.q?.trim()) {
+      const metaRows = this.db
+        .prepare(`SELECT personal_files.* ${fromClause} ${whereClause} ${orderBy} LIMIT 500`)
+        .all(...params) as PersonalFileRow[];
+      const seenIds = new Set(metaRows.map((r) => r.item_id));
+      const passageHits = this.passageStore.searchPassages({
+        q: query.q,
+        catalogueId: 'personal',
+        limit: 100,
+      });
+      const extraIds = Array.from(new Set(passageHits.items.map((p) => p.itemId))).filter(
+        (id) => !seenIds.has(id),
+      );
+      const combinedRows = [...metaRows];
+      if (extraIds.length > 0) {
+        const extraWhere = [
+          'personal_files.item_id IN (SELECT value FROM json_each(?))',
+          ...nonFtsWhere,
+        ];
+        const extraRows = this.db
+          .prepare(
+            `SELECT personal_files.* FROM personal_files WHERE ${extraWhere.join(' AND ')}`,
+          )
+          .all(JSON.stringify(extraIds), ...nonFtsParams) as PersonalFileRow[];
+        const rowById = new Map(extraRows.map((r) => [r.item_id, r]));
+        for (const id of extraIds) {
+          const row = rowById.get(id);
+          if (row) combinedRows.push(row);
+        }
+      }
+      if (query.sort === 'oldest') {
+        combinedRows.sort((a, b) => a.updated_date.localeCompare(b.updated_date));
+      } else if (query.sort === 'newest') {
+        combinedRows.sort((a, b) => b.updated_date.localeCompare(a.updated_date));
+      }
+      const total = combinedRows.length;
+      const sliced = combinedRows.slice(offset, offset + pageSize);
+      const items = sliced.map((row) => this.rowToLibraryItem(row));
+      return {
+        items,
+        page,
+        pageSize,
+        total,
+        hasMore: offset + items.length < total,
+        queryTimeMs: Date.now() - start,
+      };
+    }
 
     const total = Number(
       (

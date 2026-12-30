@@ -129,30 +129,59 @@ export class LibraryHub {
       return res;
     }
 
-    // Cross-catalogue federated query: fetch enough rows from each active source
-    const perSourceLimit = Math.min(100, Math.max(pageSize, Math.ceil((offset + pageSize) / targets.length) + 10));
-    const results = await Promise.all(
-      targets.map(async (target) => {
+    // Cross-catalogue federated query: fetch up to `needed` items per active source (chunked by 100)
+    const needed = Math.min(500, offset + pageSize);
+    const fetchFromSource = async (target: CatalogueId): Promise<PaginatedLibraryResponse> => {
+      const items: LibraryItem[] = [];
+      const matchedPassages: NonNullable<PaginatedLibraryResponse['matchedPassages']> = {};
+      let total: number | null = 0;
+      let hasMore = false;
+      let fetchedOffset = 0;
+
+      while (fetchedOffset < needed) {
+        const chunkSize = Math.min(100, needed - fetchedOffset);
         const subQuery: UnifiedLibraryQuery = {
           ...query,
           page: 1,
-          offset: 0,
-          pageSize: perSourceLimit,
+          offset: fetchedOffset,
+          pageSize: chunkSize,
         };
-        if (target === 'arxiv') return this.arxiv.queryItems(subQuery);
-        if (target === 'gutenberg') return this.gutenberg.queryItems(subQuery);
-        return this.personal.queryItems(subQuery);
-      }),
-    );
+        const chunk =
+          target === 'arxiv'
+            ? await this.arxiv.queryItems(subQuery)
+            : target === 'gutenberg'
+              ? this.gutenberg.queryItems(subQuery)
+              : this.personal.queryItems(subQuery);
+        items.push(...chunk.items);
+        total = chunk.total;
+        hasMore = chunk.hasMore;
+        if (chunk.matchedPassages) {
+          Object.assign(matchedPassages, chunk.matchedPassages);
+        }
+        if (!chunk.hasMore || chunk.items.length === 0) break;
+        fetchedOffset += chunk.items.length;
+      }
 
-    const combined: LibraryItem[] = [];
+      return {
+        items,
+        page: 1,
+        pageSize: items.length,
+        total,
+        hasMore,
+        queryTimeMs: 0,
+        matchedPassages: Object.keys(matchedPassages).length > 0 ? matchedPassages : undefined,
+      };
+    };
+
+    const results = await Promise.all(targets.map((target) => fetchFromSource(target)));
+
+    let combined: LibraryItem[] = [];
     let totalSum = 0;
     let totalKnown = true;
     let anyHasMore = false;
     const matchedPassages: NonNullable<PaginatedLibraryResponse['matchedPassages']> = {};
 
     for (const r of results) {
-      combined.push(...r.items);
       if (r.total === null) {
         totalKnown = false;
       } else {
@@ -164,11 +193,27 @@ export class LibraryHub {
       }
     }
 
-    // Sort merged results cleanly: downloaded items & latest date first when browsing
-    if (query.sort === 'oldest') {
-      combined.sort((a, b) => (a.publishedDate ?? '').localeCompare(b.publishedDate ?? ''));
-    } else if (!query.q?.trim() || query.sort === 'newest') {
-      combined.sort((a, b) => (b.publishedDate ?? '').localeCompare(a.publishedDate ?? ''));
+    const useRoundRobin =
+      Boolean(query.q?.trim()) && (!query.sort || query.sort === 'relevance');
+
+    if (useRoundRobin) {
+      const maxLen = results.reduce((max, r) => Math.max(max, r.items.length), 0);
+      for (let idx = 0; idx < maxLen; idx += 1) {
+        for (const r of results) {
+          if (idx < r.items.length) {
+            combined.push(r.items[idx]);
+          }
+        }
+      }
+    } else {
+      for (const r of results) {
+        combined.push(...r.items);
+      }
+      if (query.sort === 'oldest') {
+        combined.sort((a, b) => (a.publishedDate ?? '').localeCompare(b.publishedDate ?? ''));
+      } else {
+        combined.sort((a, b) => (b.publishedDate ?? '').localeCompare(a.publishedDate ?? ''));
+      }
     }
 
     const items = combined.slice(offset, offset + pageSize);

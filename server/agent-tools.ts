@@ -676,6 +676,11 @@ export const AGENT_TOOLS: AgentToolDefinition[] = [
           type: 'boolean',
           description: 'Only return locally available items.',
         },
+        sort: {
+          type: 'string',
+          enum: ['newest', 'oldest', 'relevance'],
+          description: 'Result sort order (defaults to relevance when searching, newest when browsing).',
+        },
         limit: {
           type: 'integer',
           minimum: 1,
@@ -712,6 +717,7 @@ export const AGENT_TOOLS: AgentToolDefinition[] = [
         language: args.language as string | undefined,
         facet: args.facet as string | undefined,
         downloadedOnly: Boolean(args.downloaded_only),
+        sort: args.sort as PaperSortOrder | undefined,
         pageSize: limit,
         offset,
       });
@@ -737,6 +743,232 @@ export const AGENT_TOOLS: AgentToolDefinition[] = [
           nextOffset,
           matchedPassages: res.matchedPassages,
           queryTimeMs: res.queryTimeMs,
+        },
+      };
+    },
+  },
+  {
+    name: 'get_item',
+    cliAlias: 'item',
+    positionalArg: 'id',
+    description:
+      'Retrieve metadata and local availability for any item across arXiv, Project Gutenberg, or Personal Library.',
+    inputSchema: {
+      type: 'object',
+      additionalProperties: false,
+      required: ['catalogue', 'id'],
+      properties: {
+        catalogue: {
+          type: 'string',
+          enum: ['arxiv', 'gutenberg', 'personal'],
+          description: 'Catalogue ID (arxiv, gutenberg, or personal).',
+        },
+        id: {
+          type: 'string',
+          description: 'Item identifier within the catalogue.',
+        },
+      },
+    },
+    examples: [
+      { description: 'Inspect a Gutenberg book', args: { catalogue: 'gutenberg', id: '1342' } },
+      { description: 'Inspect an arXiv paper', args: { catalogue: 'arxiv', id: '0704.0001' } },
+    ],
+    async execute(args, ctx) {
+      if (!ctx.hub) {
+        return {
+          text: 'Unified library hub is not initialized in this context.',
+          structuredContent: { error: 'Unified library hub unavailable.' },
+          isError: true,
+        };
+      }
+      const catalogue = String(args.catalogue).trim();
+      const id = String(args.id).trim();
+      const item = await ctx.hub.getItem(catalogue, id);
+      if (!item) {
+        return {
+          text: `Item not found: ${catalogue}:${id}`,
+          structuredContent: { error: `Item not found: ${catalogue}:${id}` },
+          isError: true,
+        };
+      }
+      const lines = [
+        `${item.canonicalId} (${item.format.toUpperCase()}) — ${item.title}`,
+        `Authors: ${item.authors}`,
+        `Status: ${item.downloaded ? 'local' : 'remote only'}${item.publishedDate ? ` | Date: ${item.publishedDate}` : ''}`,
+        item.language ? `Language: ${item.language}` : '',
+        item.tags.length > 0 ? `Tags: ${item.tags.join(', ')}` : '',
+        '',
+        item.summary,
+      ].filter((line, idx, arr) => line !== '' || arr[idx - 1] !== '');
+      return {
+        text: lines.join('\n'),
+        structuredContent: { item },
+      };
+    },
+  },
+  {
+    name: 'download_item',
+    cliAlias: 'fetch',
+    positionalArg: 'id',
+    description:
+      'Explicitly download an arXiv PDF or Project Gutenberg book (EPUB/TXT) to local storage and index its content.',
+    inputSchema: {
+      type: 'object',
+      additionalProperties: false,
+      required: ['catalogue', 'id'],
+      properties: {
+        catalogue: {
+          type: 'string',
+          enum: ['arxiv', 'gutenberg'],
+          description: 'Catalogue ID supporting downloads (arxiv or gutenberg).',
+        },
+        id: {
+          type: 'string',
+          description: 'Item identifier within the catalogue.',
+        },
+        format: {
+          type: 'string',
+          enum: ['pdf', 'epub', 'txt'],
+          description: 'Preferred download format (epub/txt for Gutenberg, pdf for arXiv).',
+        },
+        source: {
+          type: 'string',
+          enum: ['auto', 'arxiv', 'gcs'],
+          description: 'Upstream PDF source preference for arXiv.',
+        },
+        version: {
+          type: 'string',
+          description: 'Optional version string for arXiv PDFs.',
+        },
+      },
+    },
+    examples: [
+      { description: 'Download a Gutenberg EPUB', args: { catalogue: 'gutenberg', id: '1342', format: 'epub' } },
+      { description: 'Download an arXiv PDF', args: { catalogue: 'arxiv', id: '0704.0001' } },
+    ],
+    async execute(args, ctx) {
+      if (!ctx.hub) {
+        return {
+          text: 'Unified library hub is not initialized in this context.',
+          structuredContent: { error: 'Unified library hub unavailable.' },
+          isError: true,
+        };
+      }
+      const catalogue = String(args.catalogue).trim();
+      const id = String(args.id).trim();
+      const res = await ctx.hub.downloadItem(
+        catalogue,
+        id,
+        {
+          format: args.format as string | undefined,
+          source: args.source as PdfSource | undefined,
+          version: args.version as string | undefined,
+        },
+        ctx.fetchImpl,
+      );
+      return {
+        text: `Downloaded ${catalogue}:${id} locally (${JSON.stringify(res)}).`,
+        structuredContent: { catalogue, ...(res as Record<string, unknown>) },
+      };
+    },
+  },
+  {
+    name: 'read_item_section',
+    cliAlias: 'section',
+    positionalArg: 'id',
+    description:
+      'Read a specific page or chapter section from any locally available arXiv, Project Gutenberg, or Personal Library item. Never auto-downloads.',
+    inputSchema: {
+      type: 'object',
+      additionalProperties: false,
+      required: ['catalogue', 'id'],
+      properties: {
+        catalogue: {
+          type: 'string',
+          enum: ['arxiv', 'gutenberg', 'personal'],
+          description: 'Catalogue ID (arxiv, gutenberg, or personal).',
+        },
+        id: {
+          type: 'string',
+          description: 'Item identifier within the catalogue.',
+        },
+        section: {
+          type: 'integer',
+          minimum: 1,
+          default: 1,
+          description: '1-based page or section number to read.',
+        },
+        version: {
+          type: 'string',
+          description: 'Optional version or format (e.g. v1, epub, txt).',
+        },
+        max_chars: {
+          type: 'integer',
+          minimum: 100,
+          maximum: 50000,
+          default: 8000,
+          description: 'Maximum characters returned.',
+        },
+        char_offset: {
+          type: 'integer',
+          minimum: 0,
+          default: 0,
+          description: 'Character offset for continuing a truncated section.',
+        },
+      },
+    },
+    examples: [
+      { description: 'Read chapter 1 of a local Gutenberg book', args: { catalogue: 'gutenberg', id: '1342', section: 1 } },
+    ],
+    async execute(args, ctx) {
+      if (!ctx.hub) {
+        return {
+          text: 'Unified library hub is not initialized in this context.',
+          structuredContent: { error: 'Unified library hub unavailable.' },
+          isError: true,
+        };
+      }
+      const catalogue = String(args.catalogue).trim();
+      const id = String(args.id).trim();
+      const version = args.version as string | undefined;
+      const doc = await ctx.hub.getItemContent(catalogue, id, version);
+      if (!doc) {
+        return {
+          text: `Local content not available for ${catalogue}:${id}. Download it first with download_item if remote.`,
+          structuredContent: { error: `Local content not available for ${catalogue}:${id}` },
+          isError: true,
+        };
+      }
+      const requestedSection = Math.max(1, (args.section as number | undefined) ?? 1);
+      const pageEntry =
+        doc.pages.find((p) => p.pageNum === requestedSection) ??
+        doc.pages[requestedSection - 1];
+      if (!pageEntry) {
+        return {
+          text: `Section ${requestedSection} out of range (1..${doc.pageCount}) for ${doc.canonicalId}.`,
+          structuredContent: { error: `Section ${requestedSection} out of range`, pageCount: doc.pageCount },
+          isError: true,
+        };
+      }
+      const maxChars = (args.max_chars as number | undefined) ?? 8000;
+      const charOffset = (args.char_offset as number | undefined) ?? 0;
+      const fullText = pageEntry.markdown;
+      const slice = fullText.slice(charOffset, charOffset + maxChars);
+      const truncated = charOffset + slice.length < fullText.length;
+      const nextOffset = truncated ? charOffset + slice.length : null;
+      const header = `[${doc.canonicalId} ${doc.version} — Section ${pageEntry.pageNum}/${doc.pageCount}${truncated ? `, truncated; next --char-offset ${nextOffset}` : ''}]`;
+      return {
+        text: `${header}\n\n${slice}`,
+        structuredContent: {
+          catalogueId: doc.catalogueId,
+          itemId: doc.itemId,
+          canonicalId: doc.canonicalId,
+          version: doc.version,
+          section: pageEntry.pageNum,
+          totalSections: doc.pageCount,
+          text: slice,
+          truncated,
+          nextOffset,
         },
       };
     },

@@ -31,6 +31,15 @@ export function readZipEntries(input: Uint8Array): Map<string, Uint8Array> {
 
   const entryCount = view.getUint16(eocdOffset + 10, true);
   const cdOffset = view.getUint32(eocdOffset + 16, true);
+  if (entryCount === 0xffff) {
+    throw new Error('Invalid ZIP archive: ZIP64 archives are not supported.');
+  }
+  if (entryCount > 20000) {
+    throw new Error('Invalid ZIP archive: entry count exceeds maximum allowed limit.');
+  }
+  if (entryCount > 0 && cdOffset >= buf.byteLength) {
+    throw new Error('Invalid ZIP archive: Central Directory offset out of bounds.');
+  }
   const entries = new Map<string, Uint8Array>();
 
   let pos = cdOffset;
@@ -49,13 +58,16 @@ export function readZipEntries(input: Uint8Array): Map<string, Uint8Array> {
     const commentLen = view.getUint16(pos + 32, true);
     const localOffset = view.getUint32(pos + 42, true);
 
-    const name = buf.subarray(pos + 46, pos + 46 + nameLen).toString('utf8');
+    const name = buf
+      .subarray(pos + 46, pos + 46 + nameLen)
+      .toString('utf8')
+      .replace(/\\/g, '/');
     pos += 46 + nameLen + extraLen + commentLen;
 
     if (name.endsWith('/')) {
       continue;
     }
-    if (uncompressedSize > MAX_ENTRY_BYTES) {
+    if (compressedSize > MAX_ENTRY_BYTES || uncompressedSize > MAX_ENTRY_BYTES) {
       throw new Error(`ZIP entry '${name}' exceeds maximum allowed size.`);
     }
     if (localOffset + 30 > buf.byteLength || view.getUint32(localOffset, true) !== LOCAL_SIGNATURE) {
@@ -66,7 +78,7 @@ export function readZipEntries(input: Uint8Array): Map<string, Uint8Array> {
     const localExtraLen = view.getUint16(localOffset + 28, true);
     const dataStart = localOffset + 30 + localNameLen + localExtraLen;
     const dataEnd = dataStart + compressedSize;
-    if (dataEnd > buf.byteLength) {
+    if (dataStart < localOffset + 30 || dataEnd > buf.byteLength) {
       throw new Error(`Invalid ZIP archive: truncated data for '${name}'.`);
     }
 
