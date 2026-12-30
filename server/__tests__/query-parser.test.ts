@@ -1,6 +1,7 @@
 import { describe, expect, it } from 'vitest';
 import {
   mergeParsedQualifiers,
+  mergeUnifiedQualifiers,
   normalizeDateBound,
   parseSearchQuery,
   removeQualifierToken,
@@ -19,6 +20,9 @@ describe('query-parser', () => {
     expect(parsed.filters).toEqual({
       categories: ['cs.LG', 'cs.AI'],
       excludeCategories: ['hep-ph'],
+      sources: [],
+      excludeSources: [],
+      formats: [],
       authors: ['Pavel Nadolsky'],
       titles: [],
       publishedAfter: '2025-01-01',
@@ -85,5 +89,17 @@ describe('query-parser', () => {
     expect(merged.hasDoi).toBeUndefined();
     expect(merged.hasJournal).toBeUndefined();
     expect(merged.downloadedOnly).toBeUndefined();
+  });
+
+  it('parses and merges multi-catalogue source, format, and language qualifiers', () => {
+    const merged = mergeUnifiedQualifiers(
+      { q: 'source:gutenberg,personal -source:arxiv format:epub,md lang:en mystery' },
+      fixedNow,
+    );
+    expect(merged.q).toBe('mystery');
+    expect(merged.sources).toEqual(['gutenberg', 'personal']);
+    expect(merged.excludeSources).toEqual(['arxiv']);
+    expect(merged.formats).toEqual(['epub', 'md']);
+    expect(merged.language).toBe('en');
   });
 });

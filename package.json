@@ -7,8 +7,8 @@
     "dev": "vite",
     "build": "tsc -b && vite build",
     "build:assets": "vite build && node scripts/generate-embedded-assets.mjs",
-    "build:standalone": "npm run build && node scripts/generate-embedded-assets.mjs && bun build --compile server/bun-entry.ts --outfile dist-bin/arxiv-client",
-    "start:standalone": "./dist-bin/arxiv-client",
+    "build:standalone": "npm run build && node scripts/generate-embedded-assets.mjs && bun build --compile server/bun-entry.ts --outfile dist-bin/talamasca-library && ln -sf talamasca-library dist-bin/arxiv-client",
+    "start:standalone": "./dist-bin/talamasca-library",
     "preview": "vite preview",
     "test": "vitest run",
     "test:watch": "vitest"

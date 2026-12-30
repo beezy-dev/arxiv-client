@@ -1,12 +1,15 @@
 import { existsSync } from 'node:fs';
 import path from 'node:path';
 import type {
+  ItemFormat,
   PaperQuery,
   PaperSearchField,
   PaperSortOrder,
   PdfSource,
+  UnifiedLibraryQuery,
 } from './types.ts';
 import type { CatalogService } from './catalog-service.ts';
+import { LibraryHub } from './catalogues/library-hub.ts';
 import { renderSkillMarkdown } from './agent-skill.ts';
 import { handleMcpMessage } from './mcp-server.ts';
 import {
@@ -291,8 +294,96 @@ function parsePaperQuery(params: URLSearchParams): PaperQuery {
   };
 }
 
+const VALID_FORMATS = new Set<ItemFormat>(['pdf', 'epub', 'txt', 'md', 'html']);
+
+function parseUnifiedQuery(params: URLSearchParams): UnifiedLibraryQuery {
+  const sortParam = params.get('sort') as PaperSortOrder | null;
+  const pageRaw = Number(params.get('page') ?? '1');
+  const pageSizeRaw = Number(params.get('pageSize') ?? '20');
+  const offsetRaw = params.get('offset');
+  const sourcesParam = params.get('source') ?? params.get('sources');
+  const excludeParam = params.get('excludeSource') ?? params.get('excludeSources');
+  const formatsParam = params.get('format') ?? params.get('formats');
+  const formats = formatsParam
+    ? formatsParam
+        .split(',')
+        .map((s) => s.trim().toLowerCase() as ItemFormat)
+        .filter((f) => VALID_FORMATS.has(f))
+    : undefined;
+
+  return {
+    q: params.get('q') ?? undefined,
+    sources: sourcesParam
+      ? sourcesParam.split(',').map((s) => s.trim().toLowerCase()).filter(Boolean)
+      : undefined,
+    excludeSources: excludeParam
+      ? excludeParam.split(',').map((s) => s.trim().toLowerCase()).filter(Boolean)
+      : undefined,
+    formats: formats && formats.length > 0 ? formats : undefined,
+    language: params.get('lang') ?? params.get('language') ?? undefined,
+    facet: params.get('facet') ?? params.get('category') ?? undefined,
+    author: params.get('author') ?? undefined,
+    title: params.get('title') ?? undefined,
+    yearMonth: params.get('yearMonth') ?? undefined,
+    publishedAfter: params.get('publishedAfter') ?? undefined,
+    publishedBefore: params.get('publishedBefore') ?? undefined,
+    hasDoi: params.get('hasDoi') === 'true' || params.get('hasDoi') === '1',
+    noDoi: params.get('noDoi') === 'true' || params.get('noDoi') === '1',
+    hasJournal:
+      params.get('hasJournal') === 'true' || params.get('hasJournal') === '1',
+    noJournal:
+      params.get('noJournal') === 'true' || params.get('noJournal') === '1',
+    downloadedOnly:
+      params.get('downloadedOnly') === 'true' ||
+      params.get('downloadedOnly') === '1',
+    sort: sortParam && VALID_SORTS.has(sortParam) ? sortParam : undefined,
+    page: Number.isFinite(pageRaw) && pageRaw >= 1 ? Math.floor(pageRaw) : 1,
+    pageSize:
+      Number.isFinite(pageSizeRaw) && pageSizeRaw >= 1
+        ? Math.min(100, Math.floor(pageSizeRaw))
+        : 20,
+    offset:
+      offsetRaw !== null && Number.isFinite(Number(offsetRaw)) && Number(offsetRaw) >= 0
+        ? Math.floor(Number(offsetRaw))
+        : undefined,
+  };
+}
+
+function parseItemRoute(rest: string): {
+  catalogueId: string;
+  itemId: string;
+  action: 'meta' | 'content' | 'raw' | 'download';
+} | null {
+  const slashIdx = rest.indexOf('/');
+  if (slashIdx === -1) return null;
+  const catalogueId = decodeURIComponent(rest.slice(0, slashIdx));
+  let itemPart = rest.slice(slashIdx + 1);
+  let action: 'meta' | 'content' | 'raw' | 'download' = 'meta';
+
+  for (const suffix of ['content', 'raw', 'download'] as const) {
+    if (itemPart.endsWith(`/${suffix}`)) {
+      action = suffix;
+      itemPart = itemPart.slice(0, -(suffix.length + 1));
+      break;
+    }
+  }
+
+  const itemId = decodeURIComponent(itemPart);
+  if (!catalogueId || !itemId) return null;
+  return { catalogueId, itemId, action };
+}
+
+function formatMimeType(format: ItemFormat): string {
+  if (format === 'pdf') return 'application/pdf';
+  if (format === 'epub') return 'application/epub+zip';
+  if (format === 'html') return 'text/html; charset=utf-8';
+  if (format === 'md') return 'text/markdown; charset=utf-8';
+  return 'text/plain; charset=utf-8';
+}
+
 export interface StandaloneHandlerDeps {
   service: CatalogService;
+  hub?: LibraryHub;
   localPdfDir: string;
   assets: Record<string, string>;
   readAsset: (
@@ -304,6 +395,7 @@ export function createStandaloneFetchHandler(
   deps: StandaloneHandlerDeps,
 ): (request: Request) => Promise<Response> {
   const { service, localPdfDir, assets, readAsset } = deps;
+  const hub = deps.hub ?? new LibraryHub({ service });
 
   return async (request: Request): Promise<Response> => {
     const url = new URL(request.url);
@@ -324,7 +416,7 @@ export function createStandaloneFetchHandler(
           400,
         );
       }
-      const rpcResp = await handleMcpMessage(body, { service, localPdfDir });
+      const rpcResp = await handleMcpMessage(body, { service, hub, localPdfDir });
       if (rpcResp === null) {
         return new Response(null, { status: 202 });
       }
@@ -341,6 +433,140 @@ export function createStandaloneFetchHandler(
               'Cache-Control': 'no-cache',
             },
           });
+        }
+
+        if (method === 'GET' && pathname === '/api/catalogues') {
+          return jsonResponse({ catalogues: hub.listCatalogues() }, 200);
+        }
+
+        if (
+          method === 'GET' &&
+          pathname.startsWith('/api/catalogues/') &&
+          pathname.endsWith('/facets')
+        ) {
+          const id = decodeURIComponent(
+            pathname.slice('/api/catalogues/'.length, -'/facets'.length),
+          );
+          const limitRaw = Number(url.searchParams.get('limit') ?? '40');
+          const limit = Number.isFinite(limitRaw)
+            ? Math.min(200, Math.max(1, Math.floor(limitRaw)))
+            : 40;
+          return jsonResponse({ facets: hub.getFacets(id, limit) }, 200);
+        }
+
+        if (method === 'GET' && pathname === '/api/items') {
+          return jsonResponse(await hub.queryItems(parseUnifiedQuery(url.searchParams)), 200);
+        }
+
+        if (pathname.startsWith('/api/items/')) {
+          const parsed = parseItemRoute(pathname.slice('/api/items/'.length));
+          if (!parsed) {
+            return jsonResponse({ error: 'Invalid item route.' }, 400);
+          }
+          if (method === 'GET' && parsed.action === 'content') {
+            const version = url.searchParams.get('version') ?? undefined;
+            const doc = await hub.getItemContent(
+              parsed.catalogueId,
+              parsed.itemId,
+              version,
+            );
+            if (!doc) {
+              return jsonResponse(
+                { error: `Content not available locally for ${parsed.catalogueId}:${parsed.itemId}` },
+                404,
+              );
+            }
+            return jsonResponse(doc, 200);
+          }
+          if (
+            method === 'GET' &&
+            parsed.action === 'raw' &&
+            parsed.catalogueId === 'personal'
+          ) {
+            const file = await hub.readPersonalRawFile(parsed.itemId);
+            if (!file) {
+              return jsonResponse(
+                { error: `Personal file not found: ${parsed.itemId}` },
+                404,
+              );
+            }
+            return new Response(Buffer.from(file.buffer), {
+              status: 200,
+              headers: {
+                'Content-Type': formatMimeType(file.format),
+                'Content-Disposition': `inline; filename="${file.fileName.replace(/"/g, '')}"`,
+                'Content-Length': String(file.buffer.byteLength),
+              },
+            });
+          }
+          if (method === 'POST' && parsed.action === 'download') {
+            const sourceParam = url.searchParams.get('source') as PdfSource | null;
+            const source =
+              sourceParam && VALID_PDF_SOURCES.has(sourceParam)
+                ? sourceParam
+                : 'auto';
+            const status = await hub.downloadItem(parsed.catalogueId, parsed.itemId, {
+              format: url.searchParams.get('format') ?? undefined,
+              source,
+              version: url.searchParams.get('version') ?? undefined,
+            });
+            return jsonResponse(status, 200);
+          }
+          if (method === 'GET' && parsed.action === 'meta') {
+            const item = await hub.getItem(parsed.catalogueId, parsed.itemId);
+            if (!item) {
+              return jsonResponse(
+                { error: `Item not found: ${parsed.catalogueId}:${parsed.itemId}` },
+                404,
+              );
+            }
+            return jsonResponse(item, 200);
+          }
+        }
+
+        if (method === 'POST' && pathname === '/api/gutenberg/sync') {
+          let body: { localCsvPath?: string } = {};
+          try {
+            body = (await request.json()) as { localCsvPath?: string };
+          } catch {
+            body = {};
+          }
+          const synced = await hub.gutenberg.syncCatalog({
+            localCsvPath: body?.localCsvPath?.trim() || undefined,
+          });
+          return jsonResponse(synced, 200);
+        }
+
+        if (method === 'GET' && pathname === '/api/personal/sources') {
+          return jsonResponse({ sources: hub.personal.listSources() }, 200);
+        }
+
+        if (method === 'POST' && pathname === '/api/personal/sources') {
+          const body = (await request.json()) as { path?: string; name?: string };
+          if (!body?.path?.trim()) {
+            return jsonResponse({ error: 'Missing required field: path' }, 400);
+          }
+          const added = await hub.personal.addSource(body.path, body.name);
+          return jsonResponse(added, 201);
+        }
+
+        if (
+          method === 'DELETE' &&
+          pathname.startsWith('/api/personal/sources/')
+        ) {
+          const sourceId = decodeURIComponent(
+            pathname.slice('/api/personal/sources/'.length),
+          );
+          const ok = hub.personal.removeSource(sourceId);
+          if (!ok) {
+            return jsonResponse({ error: `Source not found: ${sourceId}` }, 404);
+          }
+          return jsonResponse({ removed: true, sourceId }, 200);
+        }
+
+        if (method === 'POST' && pathname === '/api/personal/scan') {
+          const scan = await hub.personal.scanSources();
+          return jsonResponse(scan, 200);
         }
 
         if (method === 'GET' && pathname === '/api/status') {

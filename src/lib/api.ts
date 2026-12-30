@@ -1,14 +1,20 @@
 import type {
   ArxivPaper,
+  CatalogueFacet,
+  CatalogueSummary,
   CategoryCount,
   DocumentMarkdownResponse,
   IndexStatus,
+  LibraryItem,
   LocalPdfStatus,
+  PaginatedLibraryResponse,
   PaginatedPapersResponse,
   PaperQuery,
   PassageIndexStatus,
   PassageSearchResponse,
   PdfSource,
+  PersonalSourceConfig,
+  UnifiedLibraryQuery,
 } from '../../server/types.ts';
 import { encodeArxivIdForPath, gcsJsonApiUrl } from './arxiv.ts';
 
@@ -157,6 +163,175 @@ export async function fetchDocumentMarkdown(
   }
   return (await res.json()) as DocumentMarkdownResponse;
 }
+
+export async function fetchCatalogues(
+  signal?: AbortSignal,
+): Promise<CatalogueSummary[]> {
+  const res = await fetch('/api/catalogues', { signal });
+  if (!res.ok) {
+    throw new Error(`Failed to fetch catalogues (${res.status})`);
+  }
+  const data = (await res.json()) as { catalogues: CatalogueSummary[] };
+  return data.catalogues;
+}
+
+export async function fetchCatalogueFacets(
+  catalogueId: string,
+  limit = 40,
+  signal?: AbortSignal,
+): Promise<CatalogueFacet[]> {
+  const res = await fetch(
+    `/api/catalogues/${encodeURIComponent(catalogueId)}/facets?limit=${limit}`,
+    { signal },
+  );
+  if (!res.ok) {
+    throw new Error(`Failed to fetch facets (${res.status})`);
+  }
+  const data = (await res.json()) as { facets: CatalogueFacet[] };
+  return data.facets;
+}
+
+export async function fetchLibraryItems(
+  query: UnifiedLibraryQuery,
+  signal?: AbortSignal,
+): Promise<PaginatedLibraryResponse> {
+  const params = new URLSearchParams();
+  if (query.q?.trim()) params.set('q', query.q.trim());
+  if (query.sources?.length) params.set('source', query.sources.join(','));
+  if (query.excludeSources?.length) params.set('excludeSource', query.excludeSources.join(','));
+  if (query.formats?.length) params.set('format', query.formats.join(','));
+  if (query.language?.trim()) params.set('lang', query.language.trim());
+  if (query.facet?.trim()) params.set('facet', query.facet.trim());
+  if (query.downloadedOnly) params.set('downloadedOnly', 'true');
+  if (query.sort) params.set('sort', query.sort);
+  if (query.page) params.set('page', String(query.page));
+  if (query.pageSize) params.set('pageSize', String(query.pageSize));
+  if (query.offset !== undefined) params.set('offset', String(query.offset));
+
+  const res = await fetch(`/api/items?${params.toString()}`, { signal });
+  if (!res.ok) {
+    const body = (await res.json().catch(() => null)) as { error?: string } | null;
+    throw new Error(body?.error ?? `Failed to query library (${res.status})`);
+  }
+  return (await res.json()) as PaginatedLibraryResponse;
+}
+
+export async function fetchItemContent(
+  catalogueId: string,
+  itemId: string,
+  version?: string,
+  signal?: AbortSignal,
+): Promise<DocumentMarkdownResponse> {
+  const qs = new URLSearchParams();
+  if (version) qs.set('version', version);
+  const queryStr = qs.toString();
+  const res = await fetch(
+    `/api/items/${encodeURIComponent(catalogueId)}/${encodeArxivIdForPath(itemId)}/content${queryStr ? `?${queryStr}` : ''}`,
+    { signal },
+  );
+  if (!res.ok) {
+    const body = (await res.json().catch(() => null)) as { error?: string } | null;
+    throw new Error(body?.error ?? `Failed to load content (${res.status})`);
+  }
+  return (await res.json()) as DocumentMarkdownResponse;
+}
+
+export async function downloadLibraryItem(
+  catalogueId: string,
+  itemId: string,
+  options?: { format?: string; source?: PdfSource; version?: string },
+): Promise<{ id: string; format?: string; version?: string; sizeBytes?: number }> {
+  const qs = new URLSearchParams();
+  if (options?.format) qs.set('format', options.format);
+  if (options?.source) qs.set('source', options.source);
+  if (options?.version) qs.set('version', options.version);
+  const queryStr = qs.toString();
+  const res = await fetch(
+    `/api/items/${encodeURIComponent(catalogueId)}/${encodeArxivIdForPath(itemId)}/download${queryStr ? `?${queryStr}` : ''}`,
+    { method: 'POST' },
+  );
+  if (!res.ok) {
+    const body = (await res.json().catch(() => null)) as { error?: string } | null;
+    throw new Error(body?.error ?? `Failed to download item (${res.status})`);
+  }
+  return (await res.json()) as { id: string; format?: string; version?: string; sizeBytes?: number };
+}
+
+export async function syncGutenbergCatalog(
+  localCsvPath?: string,
+): Promise<{ imported: number; summary: CatalogueSummary }> {
+  const res = await fetch('/api/gutenberg/sync', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(localCsvPath?.trim() ? { localCsvPath: localCsvPath.trim() } : {}),
+  });
+  if (!res.ok) {
+    const body = (await res.json().catch(() => null)) as { error?: string } | null;
+    throw new Error(body?.error ?? `Failed to sync Gutenberg catalog (${res.status})`);
+  }
+  return (await res.json()) as { imported: number; summary: CatalogueSummary };
+}
+
+export async function fetchPersonalSources(
+  signal?: AbortSignal,
+): Promise<PersonalSourceConfig[]> {
+  const res = await fetch('/api/personal/sources', { signal });
+  if (!res.ok) {
+    throw new Error(`Failed to fetch personal sources (${res.status})`);
+  }
+  const data = (await res.json()) as { sources: PersonalSourceConfig[] };
+  return data.sources;
+}
+
+export async function addPersonalSource(
+  dirPath: string,
+  name?: string,
+): Promise<{ source: PersonalSourceConfig; scan: { scanned: number; indexed: number; removed: number; summary: CatalogueSummary } }> {
+  const res = await fetch('/api/personal/sources', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ path: dirPath, name }),
+  });
+  if (!res.ok) {
+    const body = (await res.json().catch(() => null)) as { error?: string } | null;
+    throw new Error(body?.error ?? `Failed to add personal folder (${res.status})`);
+  }
+  return (await res.json()) as {
+    source: PersonalSourceConfig;
+    scan: { scanned: number; indexed: number; removed: number; summary: CatalogueSummary };
+  };
+}
+
+export async function removePersonalSource(sourceId: string): Promise<void> {
+  const res = await fetch(`/api/personal/sources/${encodeURIComponent(sourceId)}`, {
+    method: 'DELETE',
+  });
+  if (!res.ok) {
+    const body = (await res.json().catch(() => null)) as { error?: string } | null;
+    throw new Error(body?.error ?? `Failed to remove folder (${res.status})`);
+  }
+}
+
+export async function scanPersonalSources(): Promise<{
+  scanned: number;
+  indexed: number;
+  removed: number;
+  summary: CatalogueSummary;
+}> {
+  const res = await fetch('/api/personal/scan', { method: 'POST' });
+  if (!res.ok) {
+    const body = (await res.json().catch(() => null)) as { error?: string } | null;
+    throw new Error(body?.error ?? `Failed to scan personal sources (${res.status})`);
+  }
+  return (await res.json()) as {
+    scanned: number;
+    indexed: number;
+    removed: number;
+    summary: CatalogueSummary;
+  };
+}
+
+export type { LibraryItem };
 
 export async function triggerIndexRebuild(): Promise<IndexStatus> {
   const res = await fetch('/api/index/rebuild', { method: 'POST' });

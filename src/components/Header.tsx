@@ -50,11 +50,11 @@ export function Header({
       <div className="mx-auto flex max-w-[1440px] flex-wrap items-center justify-between gap-3 px-4 py-3 sm:px-6">
         <div className="flex items-center gap-3 min-w-0">
           <div className="flex size-9 shrink-0 items-center justify-center rounded-lg bg-primary text-primary-foreground font-serif font-bold text-lg shadow-xs">
-            <span aria-hidden="true">χ</span>
+            <span aria-hidden="true">T</span>
           </div>
           <div className="min-w-0">
             <p className="font-semibold tracking-tight text-foreground leading-tight truncate">
-              arXiv Catalogue
+              Talamasca Library
             </p>
             <div className="flex flex-wrap items-center gap-2 text-xs text-muted-foreground">
               {status?.mode === 'indexed' && (
@@ -114,7 +114,7 @@ export function Header({
             )}
           >
             <IconBook2 className="size-4" aria-hidden="true" />
-            <span>Catalogue</span>
+            <span>Library</span>
           </button>
           <button
             type="button"
@@ -128,7 +128,7 @@ export function Header({
             )}
           >
             <IconCloudDownload className="size-4" aria-hidden="true" />
-            <span>Bulk Access</span>
+            <span>Sources &amp; Bulk</span>
             {selectedCount > 0 && (
               <span className="ml-0.5 inline-flex min-w-5 items-center justify-center rounded-full bg-primary px-1.5 text-[11px] font-semibold text-primary-foreground">
                 {selectedCount}

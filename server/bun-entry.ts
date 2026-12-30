@@ -2,6 +2,7 @@ import { spawn } from 'node:child_process';
 import { chmodSync, existsSync, mkdirSync, rmSync } from 'node:fs';
 import path from 'node:path';
 import { CatalogService } from './catalog-service.ts';
+import { LibraryHub } from './catalogues/library-hub.ts';
 import { EMBEDDED_ASSETS } from './embedded-assets.generated.ts';
 import { findAgentTool } from './agent-tools.ts';
 import {
@@ -79,7 +80,8 @@ async function runCliOrMcp(): Promise<boolean> {
     const useLiveSocket = process.platform !== 'win32' && existsSync(socketPath);
 
     let localService: CatalogService | null = null;
-    const getLocalService = () => {
+    let localHub: LibraryHub | null = null;
+    const getLocalContext = () => {
       if (!localService) {
         localService = new CatalogService({
           metadataPath: opts.metadataPath,
@@ -88,8 +90,9 @@ async function runCliOrMcp(): Promise<boolean> {
           autoIndex: false,
           useWorker: false,
         });
+        localHub = new LibraryHub({ service: localService });
       }
-      return localService;
+      return { service: localService, hub: localHub! };
     };
 
     await runStdioMcpServer(async (payload) => {
@@ -112,12 +115,15 @@ async function runCliOrMcp(): Promise<boolean> {
           }
         }
       }
+      const local = getLocalContext();
       return handleMcpMessage(payload, {
-        service: getLocalService(),
+        service: local.service,
+        hub: local.hub,
         localPdfDir: opts.localPdfDir,
       });
     });
 
+    localHub?.dispose();
     await localService?.dispose();
     process.exit(0);
   }
@@ -182,10 +188,12 @@ async function runCliOrMcp(): Promise<boolean> {
         autoIndex: false,
         useWorker: false,
       });
+      const localHub = new LibraryHub({ service: localService });
       try {
         const tool = findAgentTool(toolName)!;
         const result = await tool.execute(args, {
           service: localService,
+          hub: localHub,
           localPdfDir: baseOpts.localPdfDir,
         });
         if (toolName === 'download_paper_pdf' && !result.isError) {
@@ -193,6 +201,7 @@ async function runCliOrMcp(): Promise<boolean> {
         }
         return result;
       } finally {
+        localHub.dispose();
         await localService.dispose();
       }
     },
@@ -227,9 +236,11 @@ const service = new CatalogService({
   autoIndex: opts.autoIndex,
   useWorker: false,
 });
+const hub = new LibraryHub({ service });
 
 const fetchHandler = createStandaloneFetchHandler({
   service,
+  hub,
   localPdfDir: opts.localPdfDir,
   assets: EMBEDDED_ASSETS,
   readAsset: async (assetRef) => {
@@ -266,7 +277,7 @@ if (process.platform !== 'win32') {
 }
 
 const boundUrl = `http://${server.hostname}:${server.port}`;
-console.log('arXiv Catalogue Client (standalone)');
+console.log('Talamasca Library (standalone)');
 console.log(`  URL:       ${boundUrl}`);
 if (socketServer) {
   console.log(`  Socket:    ${socketPath}`);
@@ -294,6 +305,7 @@ const shutdown = async () => {
       // ignore cleanup error
     }
   }
+  hub.dispose();
   await service.dispose();
   process.exit(0);
 };

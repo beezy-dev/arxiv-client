@@ -1,23 +1,25 @@
 import { AGENT_TOOLS } from './agent-tools.ts';
 
-export function renderSkillMarkdown(commandName = 'arxiv-client'): string {
+export function renderSkillMarkdown(commandName = 'talamasca-library'): string {
   const toolLines = AGENT_TOOLS.map(
     (tool) => `| \`${tool.name}\` | \`${commandName} ${tool.cliAlias}\` | ${tool.description} |`,
   );
 
   return [
     '---',
-    'name: arxiv-client',
-    'description: Search the local arXiv metadata catalogue, search indexed PDF passages, inspect paper details, download PDFs on demand, and read local PDF pages over MCP or CLI.',
+    'name: talamasca-library',
+    'description: Search across arXiv, Project Gutenberg, and Personal local document catalogues, search indexed passages, download items on demand, and read local content over MCP or CLI.',
     '---',
     '',
-    '# arXiv Catalogue Client Agent Skill',
+    '# Talamasca Library Agent Skill',
     '',
-    'Use this tool to search and inspect a local `arxiv-metadata-oai-snapshot.json` mirror (3.3M+ papers) and manage locally downloaded PDFs.',
+    'Multi-catalogue research & reading client unifying **arXiv** (`arxiv-metadata-oai-snapshot.json`), **Project Gutenberg**, and **Personal Sources** (PDF, EPUB, Markdown, TXT, HTML). Also invokable via the `arxiv-client` compatibility alias.',
     '',
     '## Quick CLI Usage',
     '',
     '```bash',
+    `${commandName} catalogues --json`,
+    `${commandName} library "source:gutenberg sherlock" --limit 5`,
     `${commandName} search "cat:cs.LG -cat:hep-ph transformer" --limit 5`,
     `${commandName} search --downloaded-only --json`,
     `${commandName} get 0704.0001`,
@@ -31,11 +33,15 @@ export function renderSkillMarkdown(commandName = 'arxiv-client'): string {
     '',
     '| Qualifier | Example | Meaning |',
     '| --- | --- | --- |',
+    '| `source:` / `catalogue:` | `source:gutenberg` | Match specific catalogue (`arxiv`, `gutenberg`, `personal`) |',
+    '| `-source:` | `-source:arxiv` | Exclude catalogue |',
+    '| `format:` | `format:epub,md` | Match item formats (`pdf`, `epub`, `txt`, `md`, `html`) |',
+    '| `lang:` | `lang:en` | Match language code |',
     '| `cat:` / `category:` | `cat:cs.LG,cs.AI` | Match any listed arXiv category |',
     '| `-cat:` | `-cat:hep-ph` | Exclude category |',
     '| `author:` | `author:"Pavel Nadolsky"` | Filter by author |',
     '| `title:` | `title:diphoton` | Match in title |',
-    '| `id:` | `id:gr-qc/9801108` | Match arXiv ID |',
+    '| `id:` | `id:gr-qc/9801108` | Match item ID |',
     '| `month:` | `month:2020-03` or `month:2003` | Publication month |',
     '| `after:` / `before:` | `after:2025-01 before:30d` | Publication date range (`YYYY-MM-DD`, `YYYY-MM`, `Nd`, `Nm`, `Ny`) |',
     '| `is:` | `is:downloaded`, `is:doi`, `is:journal` | Toggle flags (prefix `-` to negate) |',
@@ -54,7 +60,7 @@ export function renderSkillMarkdown(commandName = 'arxiv-client'): string {
     '```json',
     '{',
     '  "mcpServers": {',
-    '    "arxiv-client": {',
+    '    "talamasca-library": {',
     `      "command": "${commandName}",`,
     '      "args": ["mcp"]',
     '    }',

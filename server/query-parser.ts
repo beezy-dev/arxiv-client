@@ -1,4 +1,9 @@
-import type { PaperQuery, PaperSortOrder } from './types.ts';
+import type {
+  ItemFormat,
+  PaperQuery,
+  PaperSortOrder,
+  UnifiedLibraryQuery,
+} from './types.ts';
 
 export interface QualifierToken {
   raw: string;
@@ -12,6 +17,10 @@ export interface QualifierToken {
 export interface ParsedQualifierFilters {
   categories: string[];
   excludeCategories: string[];
+  sources: string[];
+  excludeSources: string[];
+  formats: ItemFormat[];
+  language?: string;
   authors: string[];
   titles: string[];
   id?: string;
@@ -33,6 +42,11 @@ export interface ParsedSearchQuery {
 const KNOWN_KEYS = new Map<string, string>([
   ['cat', 'cat'],
   ['category', 'cat'],
+  ['source', 'source'],
+  ['catalogue', 'source'],
+  ['format', 'format'],
+  ['lang', 'lang'],
+  ['language', 'lang'],
   ['author', 'author'],
   ['title', 'title'],
   ['id', 'id'],
@@ -42,6 +56,8 @@ const KNOWN_KEYS = new Map<string, string>([
   ['is', 'is'],
   ['sort', 'sort'],
 ]);
+
+const VALID_FORMATS = new Set<ItemFormat>(['pdf', 'epub', 'txt', 'md', 'html']);
 
 const VALID_SORTS = new Set<PaperSortOrder>([
   'relevance',
@@ -125,6 +141,9 @@ export function parseSearchQuery(
   const filters: ParsedQualifierFilters = {
     categories: [],
     excludeCategories: [],
+    sources: [],
+    excludeSources: [],
+    formats: [],
     authors: [],
     titles: [],
   };
@@ -178,6 +197,24 @@ export function parseSearchQuery(
       } else {
         filters.categories.push(...list);
       }
+    } else if (canonicalKey === 'source') {
+      const list = splitList(value).map((s) => s.toLowerCase());
+      if (negated) {
+        filters.excludeSources.push(...list);
+      } else {
+        filters.sources.push(...list);
+      }
+    } else if (canonicalKey === 'format' && !negated) {
+      const list = splitList(value)
+        .map((s) => s.toLowerCase() as ItemFormat)
+        .filter((f) => VALID_FORMATS.has(f));
+      if (list.length > 0) {
+        filters.formats.push(...list);
+      } else {
+        recognized = false;
+      }
+    } else if (canonicalKey === 'lang' && !negated) {
+      filters.language = value.toLowerCase();
     } else if (canonicalKey === 'author' && !negated) {
       filters.authors.push(value);
     } else if (canonicalKey === 'title' && !negated) {
@@ -299,6 +336,62 @@ export function mergeParsedQualifiers(
     excludeCategories: mergedExclude.length > 0 ? mergedExclude : undefined,
     author: mergedAuthor,
     title: mergedTitle,
+    yearMonth: query.yearMonth ?? f.yearMonth,
+    publishedAfter: query.publishedAfter ?? f.publishedAfter,
+    publishedBefore: query.publishedBefore ?? f.publishedBefore,
+    hasDoi: f.hasDoi === true ? true : query.hasDoi,
+    noDoi: f.hasDoi === false ? true : query.noDoi,
+    hasJournal: f.hasJournal === true ? true : query.hasJournal,
+    noJournal: f.hasJournal === false ? true : query.noJournal,
+    downloadedOnly: f.downloadedOnly === true ? true : query.downloadedOnly,
+    excludeDownloaded:
+      f.downloadedOnly === false ? true : query.excludeDownloaded,
+    sort: f.sort ?? query.sort,
+  };
+}
+
+export function mergeUnifiedQualifiers(
+  query: UnifiedLibraryQuery,
+  now: Date = new Date(),
+): UnifiedLibraryQuery {
+  if (!query.q) {
+    return query;
+  }
+  const parsed = parseSearchQuery(query.q, now);
+  if (parsed.tokens.length === 0) {
+    return query;
+  }
+
+  const f = parsed.filters;
+  const sources = Array.from(
+    new Set([...(query.sources ?? []), ...f.sources]),
+  );
+  const excludeSources = Array.from(
+    new Set([...(query.excludeSources ?? []), ...f.excludeSources]),
+  );
+  const formats = Array.from(
+    new Set([...(query.formats ?? []), ...f.formats]),
+  );
+  const authorParts = [
+    ...(query.author?.trim() ? [query.author.trim()] : []),
+    ...f.authors,
+  ];
+  const titleParts = [
+    ...(query.title?.trim() ? [query.title.trim()] : []),
+    ...f.titles,
+  ];
+  const extraFree = [parsed.freeText, f.id].filter(Boolean).join(' ').trim();
+
+  return {
+    ...query,
+    q: extraFree || undefined,
+    sources: sources.length > 0 ? sources : undefined,
+    excludeSources: excludeSources.length > 0 ? excludeSources : undefined,
+    formats: formats.length > 0 ? formats : undefined,
+    language: query.language ?? f.language,
+    facet: query.facet ?? (f.categories.length > 0 ? f.categories[0] : undefined),
+    author: authorParts.length > 0 ? authorParts.join(' ') : undefined,
+    title: titleParts.length > 0 ? titleParts.join(' ') : undefined,
     yearMonth: query.yearMonth ?? f.yearMonth,
     publishedAfter: query.publishedAfter ?? f.publishedAfter,
     publishedBefore: query.publishedBefore ?? f.publishedBefore,

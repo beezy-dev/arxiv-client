@@ -587,6 +587,94 @@ export class PassageStore {
     return grouped;
   }
 
+  getPassagesForCanonicalItems(
+    items: Array<{ catalogueId: CatalogueId; itemId: string }>,
+    q: string,
+    maxPerItem = 2,
+  ): Record<string, PassageMatch[]> {
+    const grouped: Record<string, PassageMatch[]> = {};
+    if (!q.trim() || items.length === 0) return grouped;
+
+    const byCatalogue = new Map<CatalogueId, string[]>();
+    for (const item of items) {
+      const list = byCatalogue.get(item.catalogueId) ?? [];
+      list.push(item.itemId);
+      byCatalogue.set(item.catalogueId, list);
+    }
+
+    for (const [catalogueId, itemIds] of byCatalogue.entries()) {
+      const res = this.searchPassages({
+        q,
+        catalogueId,
+        itemIds,
+        limit: Math.min(100, itemIds.length * Math.max(1, maxPerItem) * 2),
+        offset: 0,
+      });
+      for (const match of res.items) {
+        const bucket = grouped[match.canonicalId] ?? [];
+        if (bucket.length < maxPerItem) {
+          bucket.push(match);
+          grouped[match.canonicalId] = bucket;
+        }
+      }
+    }
+
+    return grouped;
+  }
+
+  deleteDocument(
+    catalogueId: CatalogueId,
+    itemId: string,
+    version?: string,
+  ): void {
+    this.runWriteTransaction(() => {
+      if (version) {
+        this.db
+          .prepare(
+            'DELETE FROM content_occurrences WHERE catalogue_id = ? AND item_id = ? AND version = ?',
+          )
+          .run(catalogueId, itemId, version);
+        this.db
+          .prepare(
+            'DELETE FROM content_pages WHERE catalogue_id = ? AND item_id = ? AND version = ?',
+          )
+          .run(catalogueId, itemId, version);
+        this.db
+          .prepare(
+            'DELETE FROM content_low_text_pages WHERE catalogue_id = ? AND item_id = ? AND version = ?',
+          )
+          .run(catalogueId, itemId, version);
+        this.db
+          .prepare(
+            'DELETE FROM content_files WHERE catalogue_id = ? AND item_id = ? AND version = ?',
+          )
+          .run(catalogueId, itemId, version);
+      } else {
+        this.db
+          .prepare(
+            'DELETE FROM content_occurrences WHERE catalogue_id = ? AND item_id = ?',
+          )
+          .run(catalogueId, itemId);
+        this.db
+          .prepare(
+            'DELETE FROM content_pages WHERE catalogue_id = ? AND item_id = ?',
+          )
+          .run(catalogueId, itemId);
+        this.db
+          .prepare(
+            'DELETE FROM content_low_text_pages WHERE catalogue_id = ? AND item_id = ?',
+          )
+          .run(catalogueId, itemId);
+        this.db
+          .prepare(
+            'DELETE FROM content_files WHERE catalogue_id = ? AND item_id = ?',
+          )
+          .run(catalogueId, itemId);
+      }
+      this.pruneOrphanedChunks();
+    });
+  }
+
   getStats(): PassageStoreStats {
     const indexedFiles = Number(
       (

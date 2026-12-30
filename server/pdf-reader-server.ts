@@ -181,24 +181,16 @@ export async function extractLocalPdfPageText(
   }
 }
 
-export async function extractAllLocalPdfPages(
-  options: ExtractAllPdfPagesOptions,
+export async function extractPdfBufferPages(
+  buffer: Uint8Array,
+  options: {
+    id: string;
+    version?: string;
+    shouldAbort?: () => boolean;
+    yieldBetweenPages?: boolean;
+  },
 ): Promise<ExtractAllPdfPagesResult> {
-  const status = getLocalPdfStatus(options.id, options.localPdfDir, options.version);
-  if (!status.downloaded) {
-    throw new PdfNotDownloadedError(options.id, options.version);
-  }
-
-  const pdf = await readLocalPdfBuffer(
-    options.id,
-    options.localPdfDir,
-    status.version,
-  );
-  if (!pdf) {
-    throw new PdfNotDownloadedError(options.id, status.version);
-  }
-
-  const fileHash = createHash('sha256').update(pdf.buffer).digest('hex');
+  const fileHash = createHash('sha256').update(buffer).digest('hex');
   const pdfjs = await loadPdfJsModule();
   const opsTable = (pdfjs as { OPS?: Record<string, number> }).OPS ?? {};
   const imageOpCodes = new Set<number>(
@@ -212,7 +204,7 @@ export async function extractAllLocalPdfPages(
   );
 
   const loadingTask = pdfjs.getDocument({
-    data: new Uint8Array(pdf.buffer),
+    data: new Uint8Array(buffer),
     useSystemFonts: true,
     disableFontFace: true,
     verbosity: 0,
@@ -255,8 +247,8 @@ export async function extractAllLocalPdfPages(
     }
 
     return {
-      id: status.id,
-      version: status.version,
+      id: options.id,
+      version: options.version ?? 'v1',
       fileHash,
       pageCount,
       pages,
@@ -264,4 +256,29 @@ export async function extractAllLocalPdfPages(
   } finally {
     await doc.destroy();
   }
+}
+
+export async function extractAllLocalPdfPages(
+  options: ExtractAllPdfPagesOptions,
+): Promise<ExtractAllPdfPagesResult> {
+  const status = getLocalPdfStatus(options.id, options.localPdfDir, options.version);
+  if (!status.downloaded) {
+    throw new PdfNotDownloadedError(options.id, options.version);
+  }
+
+  const pdf = await readLocalPdfBuffer(
+    options.id,
+    options.localPdfDir,
+    status.version,
+  );
+  if (!pdf) {
+    throw new PdfNotDownloadedError(options.id, status.version);
+  }
+
+  return extractPdfBufferPages(pdf.buffer, {
+    id: status.id,
+    version: status.version,
+    shouldAbort: options.shouldAbort,
+    yieldBetweenPages: options.yieldBetweenPages,
+  });
 }

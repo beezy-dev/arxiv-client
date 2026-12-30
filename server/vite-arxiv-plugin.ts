@@ -2,12 +2,15 @@ import path from 'node:path';
 import type { IncomingMessage, ServerResponse } from 'node:http';
 import type { Plugin, PreviewServer, ViteDevServer } from 'vite';
 import type {
+  ItemFormat,
   PaperQuery,
   PaperSearchField,
   PaperSortOrder,
   PdfSource,
+  UnifiedLibraryQuery,
 } from './types.ts';
 import { CatalogService } from './catalog-service.ts';
+import { LibraryHub } from './catalogues/library-hub.ts';
 import { renderSkillMarkdown } from './agent-skill.ts';
 import { handleMcpMessage } from './mcp-server.ts';
 import {
@@ -105,8 +108,96 @@ function readJsonBody(req: IncomingMessage): Promise<unknown> {
   });
 }
 
+const VALID_FORMATS = new Set<ItemFormat>(['pdf', 'epub', 'txt', 'md', 'html']);
+
+function parseUnifiedQuery(params: URLSearchParams): UnifiedLibraryQuery {
+  const sortParam = params.get('sort') as PaperSortOrder | null;
+  const pageRaw = Number(params.get('page') ?? '1');
+  const pageSizeRaw = Number(params.get('pageSize') ?? '20');
+  const offsetRaw = params.get('offset');
+  const sourcesParam = params.get('source') ?? params.get('sources');
+  const excludeParam = params.get('excludeSource') ?? params.get('excludeSources');
+  const formatsParam = params.get('format') ?? params.get('formats');
+  const formats = formatsParam
+    ? formatsParam
+        .split(',')
+        .map((s) => s.trim().toLowerCase() as ItemFormat)
+        .filter((f) => VALID_FORMATS.has(f))
+    : undefined;
+
+  return {
+    q: params.get('q') ?? undefined,
+    sources: sourcesParam
+      ? sourcesParam.split(',').map((s) => s.trim().toLowerCase()).filter(Boolean)
+      : undefined,
+    excludeSources: excludeParam
+      ? excludeParam.split(',').map((s) => s.trim().toLowerCase()).filter(Boolean)
+      : undefined,
+    formats: formats && formats.length > 0 ? formats : undefined,
+    language: params.get('lang') ?? params.get('language') ?? undefined,
+    facet: params.get('facet') ?? params.get('category') ?? undefined,
+    author: params.get('author') ?? undefined,
+    title: params.get('title') ?? undefined,
+    yearMonth: params.get('yearMonth') ?? undefined,
+    publishedAfter: params.get('publishedAfter') ?? undefined,
+    publishedBefore: params.get('publishedBefore') ?? undefined,
+    hasDoi: params.get('hasDoi') === 'true' || params.get('hasDoi') === '1',
+    noDoi: params.get('noDoi') === 'true' || params.get('noDoi') === '1',
+    hasJournal:
+      params.get('hasJournal') === 'true' || params.get('hasJournal') === '1',
+    noJournal:
+      params.get('noJournal') === 'true' || params.get('noJournal') === '1',
+    downloadedOnly:
+      params.get('downloadedOnly') === 'true' ||
+      params.get('downloadedOnly') === '1',
+    sort: sortParam && VALID_SORTS.has(sortParam) ? sortParam : undefined,
+    page: Number.isFinite(pageRaw) && pageRaw >= 1 ? Math.floor(pageRaw) : 1,
+    pageSize:
+      Number.isFinite(pageSizeRaw) && pageSizeRaw >= 1
+        ? Math.min(100, Math.floor(pageSizeRaw))
+        : 20,
+    offset:
+      offsetRaw !== null && Number.isFinite(Number(offsetRaw)) && Number(offsetRaw) >= 0
+        ? Math.floor(Number(offsetRaw))
+        : undefined,
+  };
+}
+
+function parseItemRoute(rest: string): {
+  catalogueId: string;
+  itemId: string;
+  action: 'meta' | 'content' | 'raw' | 'download';
+} | null {
+  const slashIdx = rest.indexOf('/');
+  if (slashIdx === -1) return null;
+  const catalogueId = decodeURIComponent(rest.slice(0, slashIdx));
+  let itemPart = rest.slice(slashIdx + 1);
+  let action: 'meta' | 'content' | 'raw' | 'download' = 'meta';
+
+  for (const suffix of ['content', 'raw', 'download'] as const) {
+    if (itemPart.endsWith(`/${suffix}`)) {
+      action = suffix;
+      itemPart = itemPart.slice(0, -(suffix.length + 1));
+      break;
+    }
+  }
+
+  const itemId = decodeURIComponent(itemPart);
+  if (!catalogueId || !itemId) return null;
+  return { catalogueId, itemId, action };
+}
+
+function formatMimeType(format: ItemFormat): string {
+  if (format === 'pdf') return 'application/pdf';
+  if (format === 'epub') return 'application/epub+zip';
+  if (format === 'html') return 'text/html; charset=utf-8';
+  if (format === 'md') return 'text/markdown; charset=utf-8';
+  return 'text/plain; charset=utf-8';
+}
+
 function createApiMiddleware(
   service: CatalogService,
+  hub: LibraryHub,
   localPdfDir: string,
 ) {
   return async (
@@ -136,7 +227,7 @@ function createApiMiddleware(
           });
           return;
         }
-        const rpcResp = await handleMcpMessage(body, { service, localPdfDir });
+        const rpcResp = await handleMcpMessage(body, { service, hub, localPdfDir });
         if (rpcResp === null) {
           res.statusCode = 202;
           res.end();
@@ -151,6 +242,154 @@ function createApiMiddleware(
         res.setHeader('Content-Type', 'text/markdown; charset=utf-8');
         res.setHeader('Cache-Control', 'no-cache');
         res.end(renderSkillMarkdown());
+        return;
+      }
+
+      if (req.method === 'GET' && pathname === '/api/catalogues') {
+        sendJson(res, 200, { catalogues: hub.listCatalogues() });
+        return;
+      }
+
+      if (
+        req.method === 'GET' &&
+        pathname.startsWith('/api/catalogues/') &&
+        pathname.endsWith('/facets')
+      ) {
+        const id = decodeURIComponent(
+          pathname.slice('/api/catalogues/'.length, -'/facets'.length),
+        );
+        const limitRaw = Number(url.searchParams.get('limit') ?? '40');
+        const limit = Number.isFinite(limitRaw)
+          ? Math.min(200, Math.max(1, Math.floor(limitRaw)))
+          : 40;
+        sendJson(res, 200, { facets: hub.getFacets(id, limit) });
+        return;
+      }
+
+      if (req.method === 'GET' && pathname === '/api/items') {
+        const q = parseUnifiedQuery(url.searchParams);
+        sendJson(res, 200, await hub.queryItems(q));
+        return;
+      }
+
+      if (pathname.startsWith('/api/items/')) {
+        const parsed = parseItemRoute(pathname.slice('/api/items/'.length));
+        if (!parsed) {
+          sendJson(res, 400, { error: 'Invalid item route.' });
+          return;
+        }
+        if (req.method === 'GET' && parsed.action === 'content') {
+          const version = url.searchParams.get('version') ?? undefined;
+          const doc = await hub.getItemContent(
+            parsed.catalogueId,
+            parsed.itemId,
+            version,
+          );
+          if (!doc) {
+            sendJson(res, 404, {
+              error: `Content not available locally for ${parsed.catalogueId}:${parsed.itemId}`,
+            });
+            return;
+          }
+          sendJson(res, 200, doc);
+          return;
+        }
+        if (
+          req.method === 'GET' &&
+          parsed.action === 'raw' &&
+          parsed.catalogueId === 'personal'
+        ) {
+          const file = await hub.readPersonalRawFile(parsed.itemId);
+          if (!file) {
+            sendJson(res, 404, { error: `Personal file not found: ${parsed.itemId}` });
+            return;
+          }
+          res.statusCode = 200;
+          res.setHeader('Content-Type', formatMimeType(file.format));
+          res.setHeader(
+            'Content-Disposition',
+            `inline; filename="${file.fileName.replace(/"/g, '')}"`,
+          );
+          res.setHeader('Content-Length', String(file.buffer.byteLength));
+          res.end(Buffer.from(file.buffer));
+          return;
+        }
+        if (req.method === 'POST' && parsed.action === 'download') {
+          const sourceParam = url.searchParams.get('source') as PdfSource | null;
+          const source =
+            sourceParam && VALID_PDF_SOURCES.has(sourceParam)
+              ? sourceParam
+              : 'auto';
+          const status = await hub.downloadItem(parsed.catalogueId, parsed.itemId, {
+            format: url.searchParams.get('format') ?? undefined,
+            source,
+            version: url.searchParams.get('version') ?? undefined,
+          });
+          sendJson(res, 200, status);
+          return;
+        }
+        if (req.method === 'GET' && parsed.action === 'meta') {
+          const item = await hub.getItem(parsed.catalogueId, parsed.itemId);
+          if (!item) {
+            sendJson(res, 404, {
+              error: `Item not found: ${parsed.catalogueId}:${parsed.itemId}`,
+            });
+            return;
+          }
+          sendJson(res, 200, item);
+          return;
+        }
+      }
+
+      if (req.method === 'POST' && pathname === '/api/gutenberg/sync') {
+        let body: { localCsvPath?: string } = {};
+        try {
+          body = (await readJsonBody(req)) as { localCsvPath?: string };
+        } catch {
+          body = {};
+        }
+        const synced = await hub.gutenberg.syncCatalog({
+          localCsvPath: body?.localCsvPath?.trim() || undefined,
+        });
+        sendJson(res, 200, synced);
+        return;
+      }
+
+      if (req.method === 'GET' && pathname === '/api/personal/sources') {
+        sendJson(res, 200, { sources: hub.personal.listSources() });
+        return;
+      }
+
+      if (req.method === 'POST' && pathname === '/api/personal/sources') {
+        const body = (await readJsonBody(req)) as { path?: string; name?: string };
+        if (!body?.path?.trim()) {
+          sendJson(res, 400, { error: 'Missing required field: path' });
+          return;
+        }
+        const added = await hub.personal.addSource(body.path, body.name);
+        sendJson(res, 201, added);
+        return;
+      }
+
+      if (
+        req.method === 'DELETE' &&
+        pathname.startsWith('/api/personal/sources/')
+      ) {
+        const sourceId = decodeURIComponent(
+          pathname.slice('/api/personal/sources/'.length),
+        );
+        const ok = hub.personal.removeSource(sourceId);
+        if (!ok) {
+          sendJson(res, 404, { error: `Source not found: ${sourceId}` });
+          return;
+        }
+        sendJson(res, 200, { removed: true, sourceId });
+        return;
+      }
+
+      if (req.method === 'POST' && pathname === '/api/personal/scan') {
+        const scan = await hub.personal.scanSources();
+        sendJson(res, 200, scan);
         return;
       }
 
@@ -310,6 +549,7 @@ function createApiMiddleware(
 
 export function arxivApiPlugin(options: ArxivApiPluginOptions = {}): Plugin {
   let service: CatalogService | null = null;
+  let hub: LibraryHub | null = null;
 
   const attach = (server: ViteDevServer | PreviewServer) => {
     const root = server.config.root;
@@ -332,10 +572,13 @@ export function arxivApiPlugin(options: ArxivApiPluginOptions = {}): Plugin {
       localPdfDir,
       autoIndex: options.autoIndex ?? true,
     });
+    hub = new LibraryHub({ service });
 
-    server.middlewares.use(createApiMiddleware(service, localPdfDir));
+    server.middlewares.use(createApiMiddleware(service, hub, localPdfDir));
 
     server.httpServer?.once('close', () => {
+      hub?.dispose();
+      hub = null;
       void service?.dispose();
       service = null;
     });

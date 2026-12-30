@@ -1,11 +1,13 @@
 import type {
   ArxivPaper,
+  ItemFormat,
   PaperQuery,
   PaperSearchField,
   PaperSortOrder,
   PdfSource,
 } from './types.ts';
 import type { CatalogService } from './catalog-service.ts';
+import type { LibraryHub } from './catalogues/library-hub.ts';
 import { getArxivLinks, getLatestVersion } from './gcs-utils.ts';
 import {
   downloadAndSavePdf,
@@ -33,6 +35,7 @@ export interface JsonSchemaObject {
 
 export interface AgentToolContext {
   service: CatalogService;
+  hub?: LibraryHub;
   localPdfDir: string;
   fetchImpl?: typeof fetch;
 }
@@ -540,8 +543,7 @@ export const AGENT_TOOLS: AgentToolDefinition[] = [
         },
         catalogue: {
           type: 'string',
-          default: 'arxiv',
-          description: 'Optional catalogue filter (default: arxiv).',
+          description: 'Optional catalogue filter (arxiv, gutenberg, personal). Omit to search all.',
         },
         paper_id: {
           type: 'string',
@@ -599,6 +601,141 @@ export const AGENT_TOOLS: AgentToolDefinition[] = [
           limit,
           hasMore: res.hasMore,
           nextOffset,
+          queryTimeMs: res.queryTimeMs,
+        },
+      };
+    },
+  },
+  {
+    name: 'list_catalogues',
+    cliAlias: 'catalogues',
+    description:
+      'List all configured Talamasca Library catalogues (arXiv, Project Gutenberg, Personal Library) with counts and status.',
+    inputSchema: {
+      type: 'object',
+      additionalProperties: false,
+      properties: {},
+    },
+    examples: [{ description: 'Show all catalogues', args: {} }],
+    async execute(_args, ctx) {
+      const catalogues = ctx.hub
+        ? ctx.hub.listCatalogues()
+        : [
+            {
+              id: 'arxiv',
+              name: 'arXiv',
+              description: 'Local arXiv metadata snapshot.',
+              enabled: true,
+              itemCount: ctx.service.getStatus().indexedCount,
+              downloadedCount: listDownloadedArxivIds(ctx.localPdfDir).size,
+              status: ctx.service.getStatus().mode === 'indexed' ? 'ready' : 'streaming',
+            },
+          ];
+      const lines = catalogues.map(
+        (c) =>
+          `${c.id.padEnd(10)} ${c.name} — ${c.itemCount !== null ? `${c.itemCount.toLocaleString('en-US')} items` : 'streaming'}, ${c.downloadedCount} local (${c.status})`,
+      );
+      return {
+        text: lines.join('\n'),
+        structuredContent: { catalogues },
+      };
+    },
+  },
+  {
+    name: 'search_library',
+    cliAlias: 'library',
+    positionalArg: 'query',
+    description:
+      'Search across all Talamasca Library catalogues (arXiv, Project Gutenberg, Personal Library) with qualifiers like source:gutenberg, -source:arxiv, format:epub,md, and lang:en.',
+    inputSchema: {
+      type: 'object',
+      additionalProperties: false,
+      properties: {
+        query: {
+          type: 'string',
+          description: 'Search text and optional inline qualifiers.',
+        },
+        source: {
+          type: 'string',
+          description: 'Restrict to one catalogue (arxiv, gutenberg, personal).',
+        },
+        format: {
+          type: 'string',
+          enum: ['pdf', 'epub', 'txt', 'md', 'html'],
+          description: 'Filter by item format.',
+        },
+        language: {
+          type: 'string',
+          description: 'Filter by language code (e.g. en, fr).',
+        },
+        facet: {
+          type: 'string',
+          description: 'Filter by category, bookshelf, or personal format/tag.',
+        },
+        downloaded_only: {
+          type: 'boolean',
+          description: 'Only return locally available items.',
+        },
+        limit: {
+          type: 'integer',
+          minimum: 1,
+          maximum: 50,
+          default: 10,
+          description: 'Maximum items to return.',
+        },
+        offset: {
+          type: 'integer',
+          minimum: 0,
+          default: 0,
+          description: 'Zero-based pagination offset.',
+        },
+      },
+    },
+    examples: [
+      { description: 'Search across all catalogues', args: { query: 'quantum', limit: 5 } },
+      { description: 'Search Gutenberg books', args: { query: 'source:gutenberg sherlock', limit: 5 } },
+    ],
+    async execute(args, ctx) {
+      if (!ctx.hub) {
+        return {
+          text: 'Unified library hub is not initialized in this context.',
+          structuredContent: { error: 'Unified library hub unavailable.' },
+          isError: true,
+        };
+      }
+      const limit = (args.limit as number | undefined) ?? 10;
+      const offset = (args.offset as number | undefined) ?? 0;
+      const res = await ctx.hub.queryItems({
+        q: args.query as string | undefined,
+        sources: args.source ? [String(args.source)] : undefined,
+        formats: args.format ? [args.format as ItemFormat] : undefined,
+        language: args.language as string | undefined,
+        facet: args.facet as string | undefined,
+        downloadedOnly: Boolean(args.downloaded_only),
+        pageSize: limit,
+        offset,
+      });
+      const nextOffset = res.hasMore ? offset + res.items.length : null;
+      const lines = res.items.map((item, idx) => {
+        const dl = item.downloaded ? ' [local]' : '';
+        return `${offset + idx + 1}. ${item.canonicalId} (${item.format.toUpperCase()})${dl} — ${item.title}\n   ${item.authors}`;
+      });
+      if (lines.length === 0) {
+        lines.push('No matching library items found.');
+      } else if (nextOffset !== null) {
+        lines.push(`\nMore results available. Next page: --offset ${nextOffset}`);
+      }
+      return {
+        text: lines.join('\n'),
+        structuredContent: {
+          items: res.items,
+          total: res.total,
+          count: res.items.length,
+          offset,
+          limit,
+          hasMore: res.hasMore,
+          nextOffset,
+          matchedPassages: res.matchedPassages,
           queryTimeMs: res.queryTimeMs,
         },
       };

@@ -2,15 +2,22 @@ import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { IconAlertTriangle, IconSearch } from '@tabler/icons-react';
 import type {
   ArxivPaper,
+  CatalogueFacet,
+  CatalogueSummary,
   CategoryCount,
   IndexStatus,
+  LibraryItem,
+  PaginatedLibraryResponse,
   PaginatedPapersResponse,
   PaperSearchField,
   PaperSortOrder,
   PassageMatch,
 } from '../server/types.ts';
 import {
+  fetchCatalogueFacets,
+  fetchCatalogues,
   fetchCategories,
+  fetchLibraryItems,
   fetchPapers,
   fetchStatus,
   triggerIndexRebuild,
@@ -32,7 +39,14 @@ import {
   PaperDetailDialog,
   type DialogLayoutMode,
 } from '@/components/PaperDetailDialog';
-import { BulkAccessPanel } from '@/components/BulkAccessPanel';
+import {
+  CatalogueRail,
+  type ActiveCatalogue,
+} from '@/components/CatalogueRail';
+import { LibraryItemCard } from '@/components/LibraryItemCard';
+import { DocumentReaderDialog } from '@/components/DocumentReaderDialog';
+import { SourcesPanel } from '@/components/SourcesPanel';
+import { Input } from '@/components/ui/input';
 import { Skeleton } from '@/components/ui/skeleton';
 import { Button } from '@/components/ui/button';
 
@@ -82,6 +96,25 @@ export function App() {
   const [results, setResults] = useState<PaginatedPapersResponse | null>(null);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
+
+  // Multi-catalogue state
+  const [activeCatalogue, setActiveCatalogue] = useState<ActiveCatalogue>('arxiv');
+  const [catalogues, setCatalogues] = useState<CatalogueSummary[]>([]);
+  const [unifiedFacets, setUnifiedFacets] = useState<CatalogueFacet[]>([]);
+  const [unifiedFacet, setUnifiedFacet] = useState('');
+  const [unifiedResults, setUnifiedResults] = useState<PaginatedLibraryResponse | null>(null);
+  const [unifiedLoading, setUnifiedLoading] = useState(false);
+  const [unifiedError, setUnifiedError] = useState<string | null>(null);
+  const [unifiedQueryText, setUnifiedQueryText] = useState('');
+  const [debouncedUnifiedQuery, setDebouncedUnifiedQuery] = useState('');
+  const [unifiedDownloadedOnly, setUnifiedDownloadedOnly] = useState(false);
+  const [unifiedPage, setUnifiedPage] = useState(1);
+  const [unifiedNonce, setUnifiedNonce] = useState(0);
+
+  // Active non-arXiv reader item
+  const [activeLibraryItem, setActiveLibraryItem] = useState<LibraryItem | null>(null);
+  const [docInitialSection, setDocInitialSection] = useState<number | undefined>(undefined);
+  const [docHighlightQuery, setDocHighlightQuery] = useState<string | undefined>(undefined);
 
   // Selected paper for modal + embedded PDF reader
   const [activePaper, setActivePaper] = useState<ArxivPaper | null>(null);
@@ -143,6 +176,73 @@ export function App() {
     }, 220);
     return () => window.clearTimeout(timer);
   }, [searchText]);
+
+  // Debounce unified search text
+  useEffect(() => {
+    const timer = window.setTimeout(() => {
+      setDebouncedUnifiedQuery(unifiedQueryText);
+      setUnifiedPage(1);
+    }, 220);
+    return () => window.clearTimeout(timer);
+  }, [unifiedQueryText]);
+
+  const loadCatalogues = useCallback(async () => {
+    try {
+      const list = await fetchCatalogues();
+      setCatalogues(list);
+    } catch {
+      // non-fatal
+    }
+  }, []);
+
+  useEffect(() => {
+    void loadCatalogues();
+  }, [loadCatalogues]);
+
+  useEffect(() => {
+    if (activeCatalogue === 'arxiv') return;
+    const controller = new AbortController();
+    fetchCatalogueFacets(activeCatalogue, 30, controller.signal)
+      .then(setUnifiedFacets)
+      .catch(() => setUnifiedFacets([]));
+    return () => controller.abort();
+  }, [activeCatalogue, unifiedNonce]);
+
+  useEffect(() => {
+    if (section !== 'catalogue' || activeCatalogue === 'arxiv') return;
+    const controller = new AbortController();
+    setUnifiedLoading(true);
+    setUnifiedError(null);
+    fetchLibraryItems(
+      {
+        q: debouncedUnifiedQuery || undefined,
+        sources: activeCatalogue === 'all' ? undefined : [activeCatalogue],
+        facet: unifiedFacet || undefined,
+        downloadedOnly: unifiedDownloadedOnly,
+        page: unifiedPage,
+        pageSize: 20,
+      },
+      controller.signal,
+    )
+      .then((data) => {
+        setUnifiedResults(data);
+        setUnifiedLoading(false);
+      })
+      .catch((err) => {
+        if (controller.signal.aborted) return;
+        setUnifiedError(err instanceof Error ? err.message : String(err));
+        setUnifiedLoading(false);
+      });
+    return () => controller.abort();
+  }, [
+    section,
+    activeCatalogue,
+    debouncedUnifiedQuery,
+    unifiedFacet,
+    unifiedDownloadedOnly,
+    unifiedPage,
+    unifiedNonce,
+  ]);
 
   // Fetch categories
   const loadCategories = useCallback(async () => {
@@ -247,13 +347,15 @@ export function App() {
   // Document title reflects current section/paper
   useEffect(() => {
     if (activePaper) {
-      document.title = `${activePaper.id} | arXiv Catalogue Client`;
+      document.title = `${activePaper.id} | Talamasca Library`;
+    } else if (activeLibraryItem) {
+      document.title = `${activeLibraryItem.title} | Talamasca Library`;
     } else if (section === 'bulk') {
-      document.title = 'Bulk Access (GCS) | arXiv Catalogue Client';
+      document.title = 'Sources & Bulk | Talamasca Library';
     } else {
-      document.title = 'arXiv Catalogue Client';
+      document.title = 'Talamasca Library';
     }
-  }, [activePaper, section]);
+  }, [activePaper, activeLibraryItem, section]);
 
   const toggleSelectPaper = useCallback(
     (paper: ArxivPaper) => {
@@ -344,11 +446,23 @@ export function App() {
       >
         <h1 className="visually-hidden">
           {section === 'catalogue'
-            ? 'arXiv Metadata Catalogue'
-            : 'Bulk Access via Google Cloud Storage'}
+            ? 'Talamasca Library'
+            : 'Sources and Bulk Access'}
         </h1>
 
-        {status?.mode === 'indexing' && (
+        {section === 'catalogue' && (
+          <CatalogueRail
+            catalogues={catalogues}
+            activeCatalogue={activeCatalogue}
+            onSelectCatalogue={(next) => {
+              setActiveCatalogue(next);
+              setUnifiedFacet('');
+              setUnifiedPage(1);
+            }}
+          />
+        )}
+
+        {status?.mode === 'indexing' && activeCatalogue === 'arxiv' && (
           <div className="mb-4 rounded-xl border border-info/30 bg-info-soft p-3 text-xs text-info flex flex-wrap items-center justify-between gap-2">
             <span>
               Building local SQLite FTS5 index from{' '}
@@ -366,7 +480,7 @@ export function App() {
           </div>
         )}
 
-        {section === 'catalogue' ? (
+        {section === 'catalogue' && activeCatalogue === 'arxiv' ? (
           <div className="grid gap-5 lg:grid-cols-[260px_1fr]">
             <CategorySidebar
               categories={categories}
@@ -542,8 +656,174 @@ export function App() {
               )}
             </div>
           </div>
+        ) : section === 'catalogue' ? (
+          <div className="grid gap-5 lg:grid-cols-[240px_1fr]">
+            <aside
+              aria-label="Catalogue facets"
+              className="rounded-xl border border-border bg-surface p-3 shadow-xs lg:sticky lg:top-20 lg:self-start space-y-2"
+            >
+              <h2 className="text-sm font-semibold text-foreground border-b border-border pb-2">
+                {activeCatalogue === 'gutenberg'
+                  ? 'Bookshelves'
+                  : activeCatalogue === 'personal'
+                    ? 'Formats'
+                    : 'Facets'}
+              </h2>
+              <div className="space-y-1 max-h-[60vh] overflow-y-auto">
+                <button
+                  type="button"
+                  onClick={() => {
+                    setUnifiedFacet('');
+                    setUnifiedPage(1);
+                  }}
+                  className={
+                    !unifiedFacet
+                      ? 'flex w-full items-center justify-between rounded-md bg-primary-soft px-2.5 py-1.5 text-xs font-semibold text-primary cursor-pointer'
+                      : 'flex w-full items-center justify-between rounded-md px-2.5 py-1.5 text-xs text-foreground hover:bg-surface-hover cursor-pointer'
+                  }
+                >
+                  <span>All</span>
+                </button>
+                {unifiedFacets.map((f) => (
+                  <button
+                    key={f.value}
+                    type="button"
+                    onClick={() => {
+                      setUnifiedFacet(unifiedFacet === f.value ? '' : f.value);
+                      setUnifiedPage(1);
+                    }}
+                    className={
+                      unifiedFacet === f.value
+                        ? 'flex w-full items-center justify-between gap-2 rounded-md bg-primary-soft px-2.5 py-1.5 text-left text-xs font-semibold text-primary cursor-pointer'
+                        : 'flex w-full items-center justify-between gap-2 rounded-md px-2.5 py-1.5 text-left text-xs text-foreground hover:bg-surface-hover cursor-pointer'
+                    }
+                  >
+                    <span className="truncate">{f.label}</span>
+                    {f.count !== null && (
+                      <span className="font-mono text-[11px] text-muted-foreground">
+                        {f.count.toLocaleString('en-US')}
+                      </span>
+                    )}
+                  </button>
+                ))}
+              </div>
+            </aside>
+
+            <div className="min-w-0 space-y-4">
+              <div className="rounded-xl border border-border bg-surface p-3.5 shadow-xs space-y-2.5">
+                <div className="flex flex-wrap items-center gap-2.5">
+                  <div className="relative flex-1 min-w-[220px]">
+                    <IconSearch
+                      className="pointer-events-none absolute left-3 top-1/2 -translate-y-1/2 size-4 text-muted-foreground"
+                      aria-hidden="true"
+                    />
+                    <Input
+                      type="search"
+                      value={unifiedQueryText}
+                      onChange={(e) => setUnifiedQueryText(e.target.value)}
+                      placeholder="Search titles, authors, or qualifiers (source:gutenberg, format:epub,md, lang:en)..."
+                      className="pl-9"
+                      aria-label="Search library"
+                    />
+                  </div>
+                  <label className="inline-flex items-center gap-2 text-xs font-medium text-foreground cursor-pointer">
+                    <input
+                      type="checkbox"
+                      checked={unifiedDownloadedOnly}
+                      onChange={(e) => {
+                        setUnifiedDownloadedOnly(e.target.checked);
+                        setUnifiedPage(1);
+                      }}
+                    />
+                    <span>Local only</span>
+                  </label>
+                  <Button
+                    size="sm"
+                    variant="outline"
+                    onClick={() => setSection('bulk')}
+                  >
+                    Manage sources
+                  </Button>
+                </div>
+              </div>
+
+              {unifiedError && (
+                <div
+                  role="alert"
+                  className="rounded-xl border border-destructive/30 bg-destructive-soft p-4 text-sm text-destructive"
+                >
+                  {unifiedError}
+                </div>
+              )}
+
+              {!unifiedLoading && unifiedResults && unifiedResults.items.length === 0 && (
+                <div className="rounded-xl border border-dashed border-border-strong bg-surface p-10 text-center space-y-3">
+                  <h2 className="text-base font-semibold text-foreground">
+                    No matching items found
+                  </h2>
+                  <p className="text-sm text-muted-foreground max-w-md mx-auto">
+                    {activeCatalogue === 'gutenberg'
+                      ? 'Sync the Project Gutenberg catalog in Sources & Bulk to browse public-domain books.'
+                      : activeCatalogue === 'personal'
+                        ? 'Add a local folder in Sources & Bulk to index your PDF, EPUB, Markdown, and TXT files.'
+                        : 'Try adjusting your query or adding more catalogues in Sources & Bulk.'}
+                  </p>
+                  <Button size="sm" onClick={() => setSection('bulk')}>
+                    Open Sources &amp; Bulk
+                  </Button>
+                </div>
+              )}
+
+              {unifiedResults && unifiedResults.items.length > 0 && (
+                <>
+                  <PaginationBar
+                    page={unifiedResults.page}
+                    pageSize={unifiedResults.pageSize}
+                    total={unifiedResults.total}
+                    hasMore={unifiedResults.hasMore}
+                    partial={false}
+                    queryTimeMs={unifiedResults.queryTimeMs}
+                    onPageChange={setUnifiedPage}
+                    onPageSizeChange={() => setUnifiedPage(1)}
+                  />
+                  <div className={unifiedLoading ? 'opacity-65 grid gap-4 xl:grid-cols-2' : 'grid gap-4 xl:grid-cols-2'}>
+                    {unifiedResults.items.map((item) => (
+                      <LibraryItemCard
+                        key={item.canonicalId}
+                        item={item}
+                        passages={unifiedResults.matchedPassages?.[item.canonicalId]}
+                        onOpen={(selected) => {
+                          if (selected.catalogueId === 'arxiv' && selected.metadata?.paper) {
+                            handleInspect(selected.metadata.paper as ArxivPaper, 'split');
+                          } else {
+                            setDocInitialSection(1);
+                            setDocHighlightQuery(debouncedUnifiedQuery.trim() || undefined);
+                            setActiveLibraryItem(selected);
+                          }
+                        }}
+                        onInspectPassage={(selected, passage) => {
+                          if (selected.catalogueId === 'arxiv' && selected.metadata?.paper) {
+                            handleInspectPassage(selected.metadata.paper as ArxivPaper, passage);
+                          } else {
+                            setDocInitialSection(passage.pageNum);
+                            setDocHighlightQuery(debouncedUnifiedQuery.trim() || passage.matchedTerms.join(' '));
+                            setActiveLibraryItem(selected);
+                          }
+                        }}
+                        onSelectTag={(tag) => {
+                          setUnifiedFacet(tag);
+                          setUnifiedPage(1);
+                        }}
+                      />
+                    ))}
+                  </div>
+                </>
+              )}
+            </div>
+          </div>
         ) : (
-          <BulkAccessPanel
+          <SourcesPanel
+            catalogues={catalogues}
             selectedPapers={selectedQueue}
             onRemovePaper={(id) => {
               setSelectedQueue((prev) => prev.filter((p) => p.id !== id));
@@ -553,22 +833,30 @@ export function App() {
               setSelectedQueue([]);
               announce('Cleared bulk download queue');
             }}
+            onCataloguesChanged={() => {
+              void loadCatalogues();
+              setUnifiedNonce((n) => n + 1);
+            }}
             onNotify={announce}
           />
         )}
       </main>
 
       <footer className="border-t border-border bg-surface py-4 text-center text-xs text-muted-foreground">
-        Local metadata mirror client for <code className="font-mono">arxiv-metadata-oai-snapshot.json</code> • Bulk dataset hosted at{' '}
-        <a
-          href="https://storage.googleapis.com/arxiv-dataset"
-          target="_blank"
-          rel="noopener noreferrer"
-          className="text-primary hover:underline"
-        >
-          gs://arxiv-dataset
-        </a>
+        <strong>Talamasca Library</strong> — Local multi-catalogue research client (arXiv, Project Gutenberg &amp; Personal Library)
       </footer>
+
+      <DocumentReaderDialog
+        item={activeLibraryItem}
+        initialSection={docInitialSection}
+        highlightQuery={docHighlightQuery}
+        onClose={() => setActiveLibraryItem(null)}
+        onNotify={announce}
+        onDownloaded={() => {
+          void loadCatalogues();
+          setUnifiedNonce((n) => n + 1);
+        }}
+      />
 
       <PaperDetailDialog
         paper={activePaper}

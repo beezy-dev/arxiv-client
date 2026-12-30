@@ -1,6 +1,6 @@
-# arXiv Catalogue Client
+# Talamasca Library (`talamasca-library` / `arxiv-client`)
 
-A fast local web client for browsing, searching, reading, and bulk-downloading papers from the local `arxiv-metadata-oai-snapshot.json` dataset (~5.5 GB, 3.3M+ records) without modifying or duplicating the raw snapshot.
+A fast local multi-catalogue research & reading client unifying **arXiv** (`arxiv-metadata-oai-snapshot.json`, ~5.5 GB / 3.3M+ records), **Project Gutenberg** public-domain books (`pg_catalog.csv`), and **Personal Sources** (local folders of PDF, EPUB, Markdown, TXT, and HTML files).
 
 Built with **Vite**, **React 19**, **TypeScript**, **Tailwind CSS v4**, **shadcn/ui-style Radix primitives**, **KaTeX**, and **PDF.js**. All direct runtime and dev dependencies use **MIT** or **Apache-2.0** licenses.
 
@@ -20,7 +20,9 @@ Built with **Vite**, **React 19**, **TypeScript**, **Tailwind CSS v4**, **shadcn
   - Select papers in the catalogue to generate a deduplicated `gsutil -m cp -I` download script (`download-arxiv.sh`) or URI list (`arxiv-gcs-uris.txt`).
   - Ready-to-copy `gsutil` presets (list archives, download March 2020 `2003/` PDFs, download full archive) and an interactive command builder with live **JSON API** and **XML API** URLs.
   - Live **GCS Bucket Explorer** querying `https://storage.googleapis.com/storage/v1/b/arxiv-dataset/o` with folder breadcrumbs, pagination, direct HTTPS downloads, and `gsutil cp` copy buttons.
-- **Agent-native CLI, MCP & SKILL surface**: Shared 7-tool registry (`search_papers`, `get_paper`, `download_paper_pdf`, `read_paper_page`, `search_passages`, `list_categories`, `catalog_status`) exposed identically via standalone CLI subcommands, stdio MCP, HTTP `POST /mcp`, private `0600` Unix socket (`<cache-dir>/arxiv.sock`), and generated `SKILL.md` (`GET /api/skill`).
+- **Multi-catalogue workspace (`Talamasca Library`)**: Switch between **All Catalogues**, **arXiv**, **Project Gutenberg**, and **Personal Library**, with `source:`, `-source:`, `format:`, and `lang:` search qualifiers.
+- **Project Gutenberg & Personal Sources**: Sync `pg_catalog.csv` (or import a local CSV) and download EPUB/plain text books on demand; add local personal folders of PDF, EPUB, Markdown, TXT, and HTML files indexed privately on device with automatic pruning when files are removed.
+- **Agent-native CLI, MCP & SKILL surface**: Shared 9-tool registry (`search_papers`, `get_paper`, `download_paper_pdf`, `read_paper_page`, `search_passages`, `list_catalogues`, `search_library`, `list_categories`, `catalog_status`) exposed identically via standalone `talamasca-library` binary (plus `arxiv-client` alias), stdio MCP, HTTP `POST /mcp`, private `0600` Unix socket (`<cache-dir>/arxiv.sock`), and generated `SKILL.md` (`GET /api/skill`).
 - **Accessible Light / Dark / System theming**: Follows OS preference via `<meta name="color-scheme" content="light dark">` with FOUC-free persistence in `localStorage`.
 
 ---
@@ -103,7 +105,15 @@ Served by `server/vite-arxiv-plugin.ts` during both `npm run dev` and `npm run p
 | `POST /api/passages/scan` | Scans `ARXIV_PDF_DIR` and enqueues unindexed local PDFs asynchronously (`202`). |
 | `GET /api/passages/markdown/<id>?version=vN&catalogue=arxiv` | Returns extracted per-page Markdown and full Markdown for a locally downloaded PDF (indexes on demand if missing; `404` if not downloaded). |
 | `POST /api/index/rebuild` | Terminates any running worker and rebuilds the SQLite FTS5 index. |
-| `POST /mcp` | JSON-RPC 2.0 MCP endpoint exposing all 7 agent tools (`202` for notifications). |
+| `GET /api/catalogues` | Lists all catalogues (`arxiv`, `gutenberg`, `personal`) with item counts and status. |
+| `GET /api/catalogues/<id>/facets?limit=40` | Returns top facets (arXiv categories, Gutenberg bookshelves, or personal formats). |
+| `GET /api/items?q=...&source=...&format=...&lang=...` | Unified federated search across one or all catalogues with canonical `matchedPassages`. |
+| `GET /api/items/<catalogue>/<id>/content?version=...` | Returns extracted Markdown sections/pages for a locally available item (`404` if not downloaded). |
+| `GET /api/items/personal/<id>/raw` | Streams a local personal file inline with strict directory-containment checks. |
+| `POST /api/items/<catalogue>/<id>/download?format=epub\|txt` | Explicit on-demand download for arXiv PDFs or Gutenberg EPUB/TXT books. |
+| `POST /api/gutenberg/sync` | Imports local `{ localCsvPath }` or downloads official `pg_catalog.csv`. |
+| `GET/POST /api/personal/sources`, `DELETE /api/personal/sources/<id>`, `POST /api/personal/scan` | Manage and incrementally scan local personal document folders. |
+| `POST /mcp` | JSON-RPC 2.0 MCP endpoint exposing all 9 agent tools (`202` for notifications). |
 | `GET /api/skill` | Returns generated `SKILL.md` documentation for AI agents. |
 
 ---

@@ -250,8 +250,10 @@ describe('agent-tools, SKILL.md, and MCP server', () => {
     expect(badMethod?.error?.code).toBe(-32601);
 
     const skill = renderSkillMarkdown();
-    expect(skill.startsWith('---\nname: arxiv-client\n')).toBe(true);
+    expect(skill.startsWith('---\nname: talamasca-library\n')).toBe(true);
     expect(skill).toContain('passages "resummation" --json');
+    expect(skill).toContain('list_catalogues');
+    expect(skill).toContain('search_library');
     for (const tool of AGENT_TOOLS) {
       expect(skill).toContain(tool.name);
     }
