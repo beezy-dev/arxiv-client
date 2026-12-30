@@ -5,6 +5,7 @@ import type {
   PaperSearchField,
   PaperSortOrder,
   PdfSource,
+  SearchMode,
 } from './types.ts';
 import type { CatalogService } from './catalog-service.ts';
 import type { LibraryHub } from './catalogues/library-hub.ts';
@@ -237,6 +238,12 @@ export const AGENT_TOOLS: AgentToolDefinition[] = [
           default: 'newest',
           description: 'Sort order for results.',
         },
+        mode: {
+          type: 'string',
+          enum: ['keyword', 'semantic', 'hybrid'],
+          default: 'keyword',
+          description: 'Search mode (falls back to keyword when no embedding model is ready).',
+        },
         limit: {
           type: 'integer',
           minimum: 1,
@@ -282,11 +289,45 @@ export const AGENT_TOOLS: AgentToolDefinition[] = [
         hasJournal: Boolean(args.has_journal),
         downloadedOnly: Boolean(args.downloaded_only),
         sort: args.sort as PaperSortOrder | undefined,
+        searchMode: (args.mode as SearchMode | undefined) ?? 'keyword',
         pageSize: limit,
         offset,
       };
 
-      const res = await ctx.service.queryPapers(query);
+      const requestedMode = (args.mode as SearchMode | undefined) ?? 'keyword';
+      const res =
+        requestedMode !== 'keyword' && ctx.hub && args.query
+          ? await (async () => {
+              const u = await ctx.hub!.queryItems({
+                q: String(args.query),
+                sources: ['arxiv'],
+                facet: args.category as string | undefined,
+                author: args.author as string | undefined,
+                yearMonth: args.year_month as string | undefined,
+                publishedAfter: args.published_after as string | undefined,
+                publishedBefore: args.published_before as string | undefined,
+                hasDoi: Boolean(args.has_doi),
+                hasJournal: Boolean(args.has_journal),
+                downloadedOnly: Boolean(args.downloaded_only),
+                sort: args.sort as PaperSortOrder | undefined,
+                searchMode: requestedMode,
+                pageSize: limit,
+                offset,
+              });
+              return {
+                items: u.items
+                  .map((it) => it.metadata?.paper as ArxivPaper | undefined)
+                  .filter((p): p is ArxivPaper => Boolean(p)),
+                total: u.total,
+                hasMore: u.hasMore,
+                mode: ctx.service.getStatus().mode,
+                partial: false,
+                queryTimeMs: u.queryTimeMs,
+                searchModeUsed: u.searchModeUsed,
+                semanticFallbackReason: u.semanticFallbackReason,
+              };
+            })()
+          : await ctx.service.queryPapers(query);
       const enriched = res.items.map((paper) => ({
         id: paper.id,
         title: cleanLine(paper.title),
@@ -681,6 +722,12 @@ export const AGENT_TOOLS: AgentToolDefinition[] = [
           enum: ['newest', 'oldest', 'relevance'],
           description: 'Result sort order (defaults to relevance when searching, newest when browsing).',
         },
+        mode: {
+          type: 'string',
+          enum: ['keyword', 'semantic', 'hybrid'],
+          default: 'keyword',
+          description: 'Search mode (falls back to keyword when no embedding model is ready).',
+        },
         limit: {
           type: 'integer',
           minimum: 1,
@@ -718,6 +765,7 @@ export const AGENT_TOOLS: AgentToolDefinition[] = [
         facet: args.facet as string | undefined,
         downloadedOnly: Boolean(args.downloaded_only),
         sort: args.sort as PaperSortOrder | undefined,
+        searchMode: (args.mode as SearchMode | undefined) ?? 'keyword',
         pageSize: limit,
         offset,
       });
@@ -1001,6 +1049,40 @@ export const AGENT_TOOLS: AgentToolDefinition[] = [
       return {
         text: lines.join('\n'),
         structuredContent: { categories },
+      };
+    },
+  },
+  {
+    name: 'semantic_status',
+    cliAlias: 'semantic',
+    description:
+      'Report detected compute device (CUDA/CoreML/Metal/Vulkan/CPU), active embedding model, installed models, vector counts, and semantic indexing progress.',
+    inputSchema: {
+      type: 'object',
+      additionalProperties: false,
+      properties: {},
+    },
+    examples: [{ description: 'Check semantic engine status', args: {} }],
+    async execute(_args, ctx) {
+      if (!ctx.hub) {
+        return {
+          text: 'Semantic engine is unavailable without an active library hub.',
+          structuredContent: { error: 'Library hub unavailable.' },
+          isError: true,
+        };
+      }
+      const status = ctx.hub.semantic.getStatus();
+      const models = ctx.hub.semantic.listModels();
+      const text = [
+        `Device: ${status.environment.selectedDevice} (${status.environment.platform}/${status.environment.arch})`,
+        `ONNX Runtime: ${status.environment.onnxRuntimeAvailable ? 'available' : 'not installed'} | llama-server: ${status.environment.llamaServerAvailable ? 'available' : 'not installed'}`,
+        `Active model: ${status.settings.activeModelSlug} (${status.settings.activeDims}d, ${status.activeModelInstalled ? 'installed' : 'not downloaded'})`,
+        `Vectors: ${status.activeVectorStats?.activeVectors ?? 0}`,
+        `Indexing: ${status.indexing.state}${status.indexing.tier ? ` (${status.indexing.tier})` : ''}`,
+      ].join('\n');
+      return {
+        text,
+        structuredContent: { status, models },
       };
     },
   },

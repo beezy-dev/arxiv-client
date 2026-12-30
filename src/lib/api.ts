@@ -15,6 +15,11 @@ import type {
   PdfSource,
   PersonalSourceConfig,
   UnifiedLibraryQuery,
+  EmbeddingModelView,
+  IndexingTier,
+  SemanticIndexJobStatus,
+  SemanticSettings,
+  SemanticStatusResponse,
 } from '../../server/types.ts';
 import { encodeArxivIdForPath, gcsJsonApiUrl } from './arxiv.ts';
 
@@ -51,6 +56,9 @@ export async function fetchPapers(
   if (query.hasJournal) params.set('hasJournal', 'true');
   if (query.downloadedOnly) params.set('downloadedOnly', 'true');
   if (query.sort) params.set('sort', query.sort);
+  if (query.searchMode && query.searchMode !== 'keyword') {
+    params.set('searchMode', query.searchMode);
+  }
   if (query.page) params.set('page', String(query.page));
   if (query.pageSize) params.set('pageSize', String(query.pageSize));
 
@@ -204,6 +212,9 @@ export async function fetchLibraryItems(
   if (query.facet?.trim()) params.set('facet', query.facet.trim());
   if (query.downloadedOnly) params.set('downloadedOnly', 'true');
   if (query.sort) params.set('sort', query.sort);
+  if (query.searchMode && query.searchMode !== 'keyword') {
+    params.set('searchMode', query.searchMode);
+  }
   if (query.page) params.set('page', String(query.page));
   if (query.pageSize) params.set('pageSize', String(query.pageSize));
   if (query.offset !== undefined) params.set('offset', String(query.offset));
@@ -331,7 +342,96 @@ export async function scanPersonalSources(): Promise<{
   };
 }
 
-export type { LibraryItem };
+export async function fetchSemanticStatus(
+  signal?: AbortSignal,
+): Promise<SemanticStatusResponse> {
+  const res = await fetch('/api/semantic/status', { signal });
+  if (!res.ok) throw new Error(`Failed to fetch semantic status (${res.status})`);
+  return (await res.json()) as SemanticStatusResponse;
+}
+
+export async function fetchSemanticModels(
+  signal?: AbortSignal,
+): Promise<EmbeddingModelView[]> {
+  const res = await fetch('/api/semantic/models', { signal });
+  if (!res.ok) throw new Error(`Failed to fetch embedding models (${res.status})`);
+  const data = (await res.json()) as { models: EmbeddingModelView[] };
+  return data.models;
+}
+
+export async function downloadSemanticModel(
+  slug: string,
+  options?: { format?: 'onnx' | 'gguf'; acceptNonCommercialLicense?: boolean },
+): Promise<{ status: SemanticStatusResponse }> {
+  const res = await fetch(`/api/semantic/models/${encodeURIComponent(slug)}/download`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(options ?? {}),
+  });
+  if (!res.ok) {
+    const body = (await res.json().catch(() => null)) as { error?: string } | null;
+    throw new Error(body?.error ?? `Failed to download model (${res.status})`);
+  }
+  return (await res.json()) as { status: SemanticStatusResponse };
+}
+
+export async function updateSemanticSettings(
+  patch: Partial<SemanticSettings>,
+): Promise<{ settings: SemanticSettings; status: SemanticStatusResponse }> {
+  const res = await fetch('/api/semantic/settings', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(patch),
+  });
+  if (!res.ok) {
+    const body = (await res.json().catch(() => null)) as { error?: string } | null;
+    throw new Error(body?.error ?? `Failed to update embedding settings (${res.status})`);
+  }
+  return (await res.json()) as {
+    settings: SemanticSettings;
+    status: SemanticStatusResponse;
+  };
+}
+
+export async function startSemanticIndex(options: {
+  tier: IndexingTier;
+  catalogue?: string;
+  facet?: string;
+  months?: number;
+  maxItems?: number;
+}): Promise<SemanticIndexJobStatus> {
+  const res = await fetch('/api/semantic/index', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(options),
+  });
+  if (!res.ok) {
+    const body = (await res.json().catch(() => null)) as { error?: string } | null;
+    throw new Error(body?.error ?? `Failed to start semantic indexing (${res.status})`);
+  }
+  return (await res.json()) as SemanticIndexJobStatus;
+}
+
+export async function pauseSemanticIndex(): Promise<SemanticIndexJobStatus> {
+  const res = await fetch('/api/semantic/index/pause', { method: 'POST' });
+  if (!res.ok) throw new Error(`Failed to pause indexing (${res.status})`);
+  return (await res.json()) as SemanticIndexJobStatus;
+}
+
+export async function cancelSemanticIndex(): Promise<SemanticIndexJobStatus> {
+  const res = await fetch('/api/semantic/index/cancel', { method: 'POST' });
+  if (!res.ok) throw new Error(`Failed to cancel indexing (${res.status})`);
+  return (await res.json()) as SemanticIndexJobStatus;
+}
+
+export type {
+  EmbeddingModelView,
+  IndexingTier,
+  LibraryItem,
+  SemanticIndexJobStatus,
+  SemanticSettings,
+  SemanticStatusResponse,
+};
 
 export async function triggerIndexRebuild(): Promise<IndexStatus> {
   const res = await fetch('/api/index/rebuild', { method: 'POST' });

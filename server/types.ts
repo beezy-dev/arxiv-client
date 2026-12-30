@@ -31,6 +31,132 @@ export type CatalogMode = 'streaming' | 'indexing' | 'indexed';
 export type PdfSource = 'auto' | 'arxiv' | 'gcs';
 export type CatalogueId = 'arxiv' | 'gutenberg' | 'personal' | (string & {});
 export type ItemFormat = 'pdf' | 'epub' | 'txt' | 'md' | 'html';
+export type SearchMode = 'keyword' | 'semantic' | 'hybrid';
+export type BackendKind = 'onnx' | 'llama-cpp' | 'http-openai' | 'mlx';
+export type ComputeDevice = 'cuda' | 'coreml' | 'metal' | 'vulkan' | 'cpu';
+export type IndexingTier = 'downloaded' | 'slice' | 'archive';
+export type PoolingMode = 'mean' | 'last_token' | 'cls';
+export type ModelLicense = 'Apache-2.0' | 'CC-BY-NC-4.0';
+export type ModelModality = 'text' | 'text+image';
+export type ModelArtifactFormat = 'onnx' | 'gguf';
+
+export interface ModelArtifactFile {
+  name: string;
+  url: string;
+  sizeBytes: number;
+  sha256: string;
+}
+
+export interface ModelArtifactSpec {
+  format: ModelArtifactFormat;
+  files: ModelArtifactFile[];
+  totalSizeBytes: number;
+}
+
+export interface EmbeddingModelSpec {
+  slug: string;
+  name: string;
+  family: 'qwen3' | 'nomic' | 'jina';
+  description: string;
+  license: ModelLicense;
+  requiresLicenseAck: boolean;
+  licenseNote: string;
+  nativeDims: number;
+  defaultDims: number;
+  supportedDims: number[];
+  maxTokens: number;
+  pooling: PoolingMode;
+  modality: ModelModality;
+  queryPrefix: string;
+  documentPrefix: string;
+  recommended?: boolean;
+  artifacts: ModelArtifactSpec[];
+}
+
+export interface ModelDownloadState {
+  slug: string;
+  status: 'idle' | 'downloading' | 'verifying' | 'ready' | 'error' | 'cancelled';
+  format: ModelArtifactFormat;
+  bytesDownloaded: number;
+  totalBytes: number;
+  percent: number;
+  currentFile: string | null;
+  error: string | null;
+}
+
+export interface VectorStoreStats {
+  storeSlug: string;
+  modelSlug: string;
+  dims: number;
+  totalSlots: number;
+  activeVectors: number;
+  deletedSlots: number;
+  codesBytes: number;
+  vecsBytes: number;
+  hasProbe: boolean;
+}
+
+export interface ComputeEnvironmentInfo {
+  platform: string;
+  arch: string;
+  selectedDevice: ComputeDevice;
+  availableDevices: ComputeDevice[];
+  cpuSimd: string[];
+  onnxRuntimeAvailable: boolean;
+  llamaServerAvailable: boolean;
+  llamaServerPath: string | null;
+}
+
+export interface SemanticSettings {
+  activeModelSlug: string;
+  activeDims: number;
+  preferredBackend: 'auto' | BackendKind;
+}
+
+export interface SemanticIndexJobStatus {
+  state: 'idle' | 'running' | 'paused' | 'completed' | 'cancelled' | 'error';
+  tier: IndexingTier | null;
+  modelSlug: string | null;
+  processed: number;
+  embedded: number;
+  skipped: number;
+  totalEstimate: number | null;
+  error: string | null;
+  startedAt: string | null;
+  finishedAt: string | null;
+}
+
+export interface EmbeddingModelView extends EmbeddingModelSpec {
+  installed: boolean;
+  installedFormat: ModelArtifactFormat | null;
+  downloadState: ModelDownloadState;
+  vectorStats: VectorStoreStats | null;
+}
+
+export interface SemanticStatusResponse {
+  environment: ComputeEnvironmentInfo;
+  settings: SemanticSettings;
+  activeModelInstalled: boolean;
+  activeVectorStats: VectorStoreStats | null;
+  indexing: SemanticIndexJobStatus;
+}
+
+export interface PassageChunkRow {
+  catalogueId: CatalogueId;
+  itemId: string;
+  version: string;
+  pageNum: number;
+  contentKey: string;
+  text: string;
+}
+
+export interface PassageStoreLike {
+  listAllPassageChunks(options?: {
+    catalogueId?: string;
+    limit?: number;
+    offset?: number;
+  }): PassageChunkRow[];
+}
 
 export interface LibraryItem {
   catalogueId: CatalogueId;
@@ -97,6 +223,7 @@ export interface UnifiedLibraryQuery {
   downloadedOnly?: boolean;
   excludeDownloaded?: boolean;
   sort?: PaperSortOrder;
+  searchMode?: SearchMode;
   page?: number;
   pageSize?: number;
   offset?: number;
@@ -110,6 +237,8 @@ export interface PaginatedLibraryResponse {
   hasMore: boolean;
   queryTimeMs: number;
   matchedPassages?: Record<string, PassageMatch[]>;
+  searchModeUsed?: SearchMode;
+  semanticFallbackReason?: string;
 }
 
 export interface PassageMatch {
@@ -184,6 +313,7 @@ export interface PaperQuery {
   ids?: string[];
   excludeIds?: string[];
   sort?: PaperSortOrder;
+  searchMode?: SearchMode;
   page?: number;
   pageSize?: number;
   offset?: number;
@@ -199,6 +329,8 @@ export interface PaginatedPapersResponse {
   partial: boolean;
   queryTimeMs: number;
   matchedPassages?: Record<string, PassageMatch[]>;
+  searchModeUsed?: SearchMode;
+  semanticFallbackReason?: string;
 }
 
 export interface CategoryCount {

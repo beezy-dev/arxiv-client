@@ -8,6 +8,7 @@ import {
 import type {
   PaperSearchField,
   PaperSortOrder,
+  SearchMode,
 } from '../../server/types.ts';
 import {
   parseSearchQuery,
@@ -35,6 +36,8 @@ export interface FilterBarProps {
   onDownloadedOnlyChange: (value: boolean) => void;
   sort: PaperSortOrder;
   onSortChange: (sort: PaperSortOrder) => void;
+  searchMode?: SearchMode;
+  onSearchModeChange?: (mode: SearchMode) => void;
   viewMode: ViewMode;
   onViewModeChange: (mode: ViewMode) => void;
   activeCategory: string;
@@ -59,6 +62,8 @@ export function FilterBar({
   onDownloadedOnlyChange,
   sort,
   onSortChange,
+  searchMode = 'keyword',
+  onSearchModeChange,
   viewMode,
   onViewModeChange,
   activeCategory,
@@ -263,9 +268,35 @@ export function FilterBar({
           )}
         </div>
 
-        <div
-          role="group"
-          aria-label="Result view mode"
+        <div className="flex flex-wrap items-center gap-2">
+          {onSearchModeChange && (
+            <div
+              role="group"
+              aria-label="Search mode"
+              className="inline-flex items-center rounded-md border border-border bg-background-subtle p-0.5"
+            >
+              {(['keyword', 'hybrid', 'semantic'] as const).map((m) => (
+                <button
+                  key={m}
+                  type="button"
+                  onClick={() => onSearchModeChange(m)}
+                  aria-pressed={searchMode === m}
+                  className={cn(
+                    'rounded px-2 py-1 text-xs font-medium capitalize cursor-pointer min-h-7',
+                    searchMode === m
+                      ? 'bg-primary-soft text-primary font-semibold'
+                      : 'text-muted-foreground hover:text-foreground',
+                  )}
+                >
+                  {m}
+                </button>
+              ))}
+            </div>
+          )}
+
+          <div
+            role="group"
+            aria-label="Result view mode"
           className="inline-flex items-center rounded-md border border-border bg-background-subtle p-0.5"
         >
           <button
@@ -298,6 +329,7 @@ export function FilterBar({
             <IconList className="size-3.5" aria-hidden="true" />
             <span>Table</span>
           </button>
+        </div>
         </div>
       </div>
     </section>

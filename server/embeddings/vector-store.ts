@@ -1,0 +1,576 @@
+import {
+  appendFileSync,
+  existsSync,
+  mkdirSync,
+  readFileSync,
+  renameSync,
+  truncateSync,
+  writeFileSync,
+} from 'node:fs';
+import path from 'node:path';
+import type { CatalogueId } from '../types.ts';
+import { toCanonicalId } from '../chunker.ts';
+import {
+  openSqliteDatabase,
+  type SqliteDatabaseLike,
+} from '../sqlite-core.mjs';
+import {
+  codeByteLength,
+  encodeFp16Vector,
+  funnelSearch,
+  quantizeVectorToBits,
+} from './binary-scan.ts';
+import {
+  cosineSimilarity,
+  makeVectorStoreSlug,
+  type PoolingMode,
+} from './model-catalog.ts';
+
+export const VECTOR_SCHEMA_VERSION = 1;
+export const DEFAULT_PROBE_TEXT = 'Talamasca embedding space probe v1.';
+
+export class IncompatibleModelError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = 'IncompatibleModelError';
+  }
+}
+
+export interface VectorStoreManifest {
+  schemaVersion: number;
+  modelSlug: string;
+  dims: number;
+  pooling: PoolingMode;
+  queryPrefix: string;
+  documentPrefix: string;
+  probeText: string;
+  probeVector: number[];
+  updatedAt: string;
+}
+
+export interface VectorEntryInput {
+  catalogueId: CatalogueId;
+  itemId: string;
+  chunkKey: string;
+  pageNum?: number;
+  vector: Float32Array;
+}
+
+export interface VectorSearchHit {
+  catalogueId: CatalogueId;
+  itemId: string;
+  canonicalId: string;
+  chunkKey: string;
+  pageNum: number;
+  score: number;
+  hamming: number;
+}
+
+export interface VectorStoreStats {
+  storeSlug: string;
+  modelSlug: string;
+  dims: number;
+  totalSlots: number;
+  activeVectors: number;
+  deletedSlots: number;
+  codesBytes: number;
+  vecsBytes: number;
+  hasProbe: boolean;
+}
+
+/**
+ * Model-isolated flat binary vector store ("No Vector DB"):
+ * - `manifest.json`: model metadata + probe vector stamp (`cosine >= 0.999`)
+ * - `codes.bin`: 1-bit binary quantized codes (`ceil(dims/8)` bytes/slot)
+ * - `vecs.bin`: exact fp16 vectors (`dims * 2` bytes/slot)
+ * - `slots.sqlite`: canonical `(catalogue_id, item_id, chunk_key) <-> slot` map
+ */
+export class VectorStore {
+  readonly dir: string;
+  readonly storeSlug: string;
+  readonly modelSlug: string;
+  readonly dims: number;
+  readonly codeBytes: number;
+  readonly vecBytes: number;
+  readonly manifestPath: string;
+  readonly codesPath: string;
+  readonly vecsPath: string;
+  readonly slotsDbPath: string;
+  private readonly db: SqliteDatabaseLike;
+  private manifest: VectorStoreManifest | null = null;
+
+  constructor(options: {
+    cacheDir: string;
+    modelSlug: string;
+    dims: number;
+    pooling?: PoolingMode;
+    queryPrefix?: string;
+    documentPrefix?: string;
+  }) {
+    this.modelSlug = options.modelSlug;
+    this.dims = Math.max(1, Math.floor(options.dims));
+    this.storeSlug = makeVectorStoreSlug(this.modelSlug, this.dims);
+    this.codeBytes = codeByteLength(this.dims);
+    this.vecBytes = this.dims * 2;
+    this.dir = path.join(options.cacheDir, 'vectors', this.storeSlug);
+    this.manifestPath = path.join(this.dir, 'manifest.json');
+    this.codesPath = path.join(this.dir, 'codes.bin');
+    this.vecsPath = path.join(this.dir, 'vecs.bin');
+    this.slotsDbPath = path.join(this.dir, 'slots.sqlite');
+
+    mkdirSync(this.dir, { recursive: true });
+    if (!existsSync(this.codesPath)) writeFileSync(this.codesPath, Buffer.alloc(0));
+    if (!existsSync(this.vecsPath)) writeFileSync(this.vecsPath, Buffer.alloc(0));
+
+    this.db = openSqliteDatabase(this.slotsDbPath, { readOnly: false });
+    this.db.exec(`
+      PRAGMA journal_mode = WAL;
+      PRAGMA synchronous = NORMAL;
+      PRAGMA busy_timeout = 5000;
+      CREATE TABLE IF NOT EXISTS vector_slots (
+        slot INTEGER PRIMARY KEY,
+        catalogue_id TEXT NOT NULL,
+        item_id TEXT NOT NULL,
+        chunk_key TEXT NOT NULL,
+        page_num INTEGER NOT NULL DEFAULT 1,
+        deleted INTEGER NOT NULL DEFAULT 0,
+        updated_at TEXT NOT NULL
+      );
+      CREATE INDEX IF NOT EXISTS idx_vslots_lookup
+        ON vector_slots(catalogue_id, item_id, chunk_key);
+      CREATE INDEX IF NOT EXISTS idx_vslots_active
+        ON vector_slots(deleted, catalogue_id);
+    `);
+
+    this.manifest = this.loadManifest();
+    this.recoverFromCrash();
+
+    if (!this.manifest && options.pooling) {
+      this.manifest = {
+        schemaVersion: VECTOR_SCHEMA_VERSION,
+        modelSlug: this.modelSlug,
+        dims: this.dims,
+        pooling: options.pooling,
+        queryPrefix: options.queryPrefix ?? '',
+        documentPrefix: options.documentPrefix ?? '',
+        probeText: DEFAULT_PROBE_TEXT,
+        probeVector: [],
+        updatedAt: new Date().toISOString(),
+      };
+    }
+  }
+
+  private loadManifest(): VectorStoreManifest | null {
+    if (!existsSync(this.manifestPath)) return null;
+    try {
+      const parsed = JSON.parse(
+        readFileSync(this.manifestPath, 'utf8'),
+      ) as VectorStoreManifest;
+      if (parsed && parsed.modelSlug === this.modelSlug && parsed.dims === this.dims) {
+        return parsed;
+      }
+      return null;
+    } catch {
+      return null;
+    }
+  }
+
+  private saveManifest(manifest: VectorStoreManifest): void {
+    const tmp = `${this.manifestPath}.tmp-${process.pid}-${Date.now()}`;
+    writeFileSync(tmp, JSON.stringify(manifest, null, 2), 'utf8');
+    renameSync(tmp, this.manifestPath);
+    this.manifest = manifest;
+  }
+
+  /**
+   * Silent automatic crash recovery: aligns `.codes`/`.vecs` byte lengths with
+   * committed rows in `slots.sqlite`.
+   */
+  private recoverFromCrash(): void {
+    const maxRow = this.db
+      .prepare('SELECT COALESCE(MAX(slot), -1) AS max_slot FROM vector_slots')
+      .get() as { max_slot: number | bigint };
+    const committedSlots = Number(maxRow.max_slot) + 1;
+
+    const codesSize = existsSync(this.codesPath) ? readFileSync(this.codesPath).byteLength : 0;
+    const vecsSize = existsSync(this.vecsPath) ? readFileSync(this.vecsPath).byteLength : 0;
+    const fileCodesSlots = Math.floor(codesSize / this.codeBytes);
+    const fileVecsSlots = Math.floor(vecsSize / this.vecBytes);
+
+    const expectedCodesBytes = committedSlots * this.codeBytes;
+    const expectedVecsBytes = committedSlots * this.vecBytes;
+
+    if (codesSize > expectedCodesBytes) {
+      truncateSync(this.codesPath, expectedCodesBytes);
+    }
+    if (vecsSize > expectedVecsBytes) {
+      truncateSync(this.vecsPath, expectedVecsBytes);
+    }
+
+    const validFileSlots = Math.min(fileCodesSlots, fileVecsSlots);
+    if (committedSlots > validFileSlots) {
+      this.db
+        .prepare('UPDATE vector_slots SET deleted = 1 WHERE slot >= ? AND deleted = 0')
+        .run(validFileSlots);
+    }
+  }
+
+  getManifest(): VectorStoreManifest | null {
+    return this.manifest ? { ...this.manifest } : null;
+  }
+
+  setProbeVector(
+    probeVector: Float32Array,
+    meta?: { pooling: PoolingMode; queryPrefix: string; documentPrefix: string },
+  ): void {
+    const next: VectorStoreManifest = {
+      schemaVersion: VECTOR_SCHEMA_VERSION,
+      modelSlug: this.modelSlug,
+      dims: this.dims,
+      pooling: meta?.pooling ?? this.manifest?.pooling ?? 'mean',
+      queryPrefix: meta?.queryPrefix ?? this.manifest?.queryPrefix ?? '',
+      documentPrefix: meta?.documentPrefix ?? this.manifest?.documentPrefix ?? '',
+      probeText: DEFAULT_PROBE_TEXT,
+      probeVector: Array.from(probeVector),
+      updatedAt: new Date().toISOString(),
+    };
+    this.saveManifest(next);
+  }
+
+  /**
+   * Validates embedding space compatibility using a probe vector cosine stamp (`>= 0.999`).
+   */
+  validateProbe(probeVector: Float32Array, threshold = 0.999): boolean {
+    if (!this.manifest || this.manifest.probeVector.length === 0) {
+      return true;
+    }
+    if (probeVector.length !== this.dims) {
+      throw new IncompatibleModelError(
+        `Vector dimension mismatch for '${this.storeSlug}': expected ${this.dims}, got ${probeVector.length}.`,
+      );
+    }
+    const stored = Float32Array.from(this.manifest.probeVector);
+    const cos = cosineSimilarity(stored, probeVector);
+    if (cos < threshold) {
+      throw new IncompatibleModelError(
+        `Incompatible embedding model for '${this.storeSlug}' (probe cosine ${cos.toFixed(5)} < ${threshold}).`,
+      );
+    }
+    return true;
+  }
+
+  hasKey(catalogueId: CatalogueId, itemId: string, chunkKey: string): boolean {
+    const row = this.db
+      .prepare(
+        `SELECT 1 AS ok FROM vector_slots
+         WHERE catalogue_id = ? AND item_id = ? AND chunk_key = ? AND deleted = 0
+         LIMIT 1`,
+      )
+      .get(catalogueId, itemId, chunkKey);
+    return Boolean(row);
+  }
+
+  upsertVectors(entries: VectorEntryInput[]): number {
+    if (entries.length === 0) return 0;
+
+    for (const e of entries) {
+      if (e.vector.length !== this.dims) {
+        throw new Error(
+          `Vector dimension mismatch: expected ${this.dims}, got ${e.vector.length}.`,
+        );
+      }
+    }
+
+    const maxRow = this.db
+      .prepare('SELECT COALESCE(MAX(slot), -1) AS max_slot FROM vector_slots')
+      .get() as { max_slot: number | bigint };
+    let nextSlot = Number(maxRow.max_slot) + 1;
+
+    const codesChunk = Buffer.allocUnsafe(entries.length * this.codeBytes);
+    const vecsChunk = Buffer.allocUnsafe(entries.length * this.vecBytes);
+
+    for (let i = 0; i < entries.length; i += 1) {
+      const qBits = quantizeVectorToBits(entries[i].vector);
+      codesChunk.set(qBits, i * this.codeBytes);
+
+      const fp16 = encodeFp16Vector(entries[i].vector);
+      const fp16Bytes = new Uint8Array(fp16.buffer, fp16.byteOffset, fp16.byteLength);
+      vecsChunk.set(fp16Bytes, i * this.vecBytes);
+    }
+
+    // Append binary payloads first; crash recovery truncates uncommitted bytes if DB fails
+    appendFileSync(this.codesPath, codesChunk);
+    appendFileSync(this.vecsPath, vecsChunk);
+
+    const nowIso = new Date().toISOString();
+    const markSuperseded = this.db.prepare(
+      `UPDATE vector_slots SET deleted = 1, updated_at = ?
+       WHERE catalogue_id = ? AND item_id = ? AND chunk_key = ? AND deleted = 0`,
+    );
+    const insertSlot = this.db.prepare(
+      `INSERT INTO vector_slots (
+         slot, catalogue_id, item_id, chunk_key, page_num, deleted, updated_at
+       ) VALUES (?, ?, ?, ?, ?, 0, ?)`,
+    );
+
+    this.db.exec('BEGIN IMMEDIATE');
+    try {
+      for (const entry of entries) {
+        markSuperseded.run(nowIso, entry.catalogueId, entry.itemId, entry.chunkKey);
+        insertSlot.run(
+          nextSlot,
+          entry.catalogueId,
+          entry.itemId,
+          entry.chunkKey,
+          entry.pageNum ?? 1,
+          nowIso,
+        );
+        nextSlot += 1;
+      }
+      this.db.exec('COMMIT');
+    } catch (err) {
+      try {
+        this.db.exec('ROLLBACK');
+      } catch {
+        // ignore rollback error
+      }
+      this.recoverFromCrash();
+      throw err;
+    }
+
+    return entries.length;
+  }
+
+  markDeleted(catalogueId: CatalogueId, itemId: string): number {
+    const res = this.db
+      .prepare(
+        `UPDATE vector_slots SET deleted = 1, updated_at = ?
+         WHERE catalogue_id = ? AND item_id = ? AND deleted = 0`,
+      )
+      .run(new Date().toISOString(), catalogueId, itemId);
+    return Number(res.changes ?? 0);
+  }
+
+  compact(): { activeCount: number; reclaimedSlots: number } {
+    const allRows = this.db
+      .prepare(
+        `SELECT slot, catalogue_id, item_id, chunk_key, page_num, updated_at
+         FROM vector_slots
+         WHERE deleted = 0
+         ORDER BY slot ASC`,
+      )
+      .all() as Array<{
+      slot: number | bigint;
+      catalogue_id: string;
+      item_id: string;
+      chunk_key: string;
+      page_num: number;
+      updated_at: string;
+    }>;
+
+    const totalBefore = Number(
+      (
+        this.db.prepare('SELECT COUNT(*) AS cnt FROM vector_slots').get() as {
+          cnt: number | bigint;
+        }
+      ).cnt,
+    );
+
+    const oldCodes = readFileSync(this.codesPath);
+    const oldVecs = readFileSync(this.vecsPath);
+    const newCodes = Buffer.allocUnsafe(allRows.length * this.codeBytes);
+    const newVecs = Buffer.allocUnsafe(allRows.length * this.vecBytes);
+
+    for (let newIdx = 0; newIdx < allRows.length; newIdx += 1) {
+      const oldSlot = Number(allRows[newIdx].slot);
+      oldCodes.copy(
+        newCodes,
+        newIdx * this.codeBytes,
+        oldSlot * this.codeBytes,
+        (oldSlot + 1) * this.codeBytes,
+      );
+      oldVecs.copy(
+        newVecs,
+        newIdx * this.vecBytes,
+        oldSlot * this.vecBytes,
+        (oldSlot + 1) * this.vecBytes,
+      );
+    }
+
+    const codesTmp = `${this.codesPath}.tmp-${process.pid}-${Date.now()}`;
+    const vecsTmp = `${this.vecsPath}.tmp-${process.pid}-${Date.now()}`;
+    writeFileSync(codesTmp, newCodes);
+    writeFileSync(vecsTmp, newVecs);
+
+    this.db.exec('BEGIN IMMEDIATE');
+    try {
+      this.db.exec('DELETE FROM vector_slots');
+      const insert = this.db.prepare(
+        `INSERT INTO vector_slots (
+           slot, catalogue_id, item_id, chunk_key, page_num, deleted, updated_at
+         ) VALUES (?, ?, ?, ?, ?, 0, ?)`,
+      );
+      for (let newIdx = 0; newIdx < allRows.length; newIdx += 1) {
+        const r = allRows[newIdx];
+        insert.run(
+          newIdx,
+          r.catalogue_id,
+          r.item_id,
+          r.chunk_key,
+          Number(r.page_num),
+          r.updated_at,
+        );
+      }
+      renameSync(codesTmp, this.codesPath);
+      renameSync(vecsTmp, this.vecsPath);
+      this.db.exec('COMMIT');
+    } catch (err) {
+      try {
+        this.db.exec('ROLLBACK');
+      } catch {
+        // ignore
+      }
+      throw err;
+    }
+
+    return {
+      activeCount: allRows.length,
+      reclaimedSlots: Math.max(0, totalBefore - allRows.length),
+    };
+  }
+
+  search(
+    queryVector: Float32Array,
+    options: {
+      topK?: number;
+      shortlistK?: number;
+      catalogueIds?: CatalogueId[];
+      allowedCanonicalIds?: ReadonlySet<string>;
+    } = {},
+  ): VectorSearchHit[] {
+    if (queryVector.length !== this.dims) {
+      throw new IncompatibleModelError(
+        `Query vector dimension mismatch for '${this.storeSlug}': expected ${this.dims}, got ${queryVector.length}.`,
+      );
+    }
+
+    const maxRow = this.db
+      .prepare('SELECT COALESCE(MAX(slot), -1) AS max_slot FROM vector_slots')
+      .get() as { max_slot: number | bigint };
+    const slotCount = Number(maxRow.max_slot) + 1;
+    if (slotCount <= 0) return [];
+
+    const allowedSlots = new Uint8Array(slotCount);
+    const filterCats =
+      options.catalogueIds && options.catalogueIds.length > 0
+        ? new Set(options.catalogueIds)
+        : null;
+
+    const rows = this.db
+      .prepare(
+        'SELECT slot, catalogue_id, item_id, chunk_key, page_num FROM vector_slots WHERE deleted = 0',
+      )
+      .all() as Array<{
+      slot: number | bigint;
+      catalogue_id: string;
+      item_id: string;
+      chunk_key: string;
+      page_num: number;
+    }>;
+
+    const rowBySlot = new Map<
+      number,
+      { catalogueId: string; itemId: string; chunkKey: string; pageNum: number }
+    >();
+    let allowedCount = 0;
+
+    for (const r of rows) {
+      const slot = Number(r.slot);
+      if (slot < 0 || slot >= slotCount) continue;
+      if (filterCats && !filterCats.has(r.catalogue_id)) continue;
+      const canonical = toCanonicalId(r.catalogue_id, r.item_id);
+      if (options.allowedCanonicalIds && !options.allowedCanonicalIds.has(canonical)) {
+        continue;
+      }
+      allowedSlots[slot] = 1;
+      allowedCount += 1;
+      rowBySlot.set(slot, {
+        catalogueId: r.catalogue_id,
+        itemId: r.item_id,
+        chunkKey: r.chunk_key,
+        pageNum: Number(r.page_num),
+      });
+    }
+
+    if (allowedCount === 0) return [];
+
+    const codesRaw = readFileSync(this.codesPath);
+    const vecsRaw = readFileSync(this.vecsPath);
+    const codesBuffer = new Uint8Array(codesRaw.buffer, codesRaw.byteOffset, codesRaw.byteLength);
+    // Copy to ensure 2-byte alignment for Uint16Array view
+    const vecsAligned = new Uint8Array(vecsRaw.byteLength);
+    vecsAligned.set(vecsRaw);
+    const vecsBuffer = new Uint16Array(vecsAligned.buffer, 0, Math.floor(vecsAligned.byteLength / 2));
+
+    const hits = funnelSearch({
+      queryVector,
+      codesBuffer,
+      vecsBuffer,
+      slotCount,
+      dims: this.dims,
+      allowedSlots,
+      shortlistK: options.shortlistK ?? 480,
+      topK: options.topK ?? 20,
+    });
+
+    return hits
+      .map((h) => {
+        const meta = rowBySlot.get(h.slot);
+        if (!meta) return null;
+        return {
+          catalogueId: meta.catalogueId,
+          itemId: meta.itemId,
+          canonicalId: toCanonicalId(meta.catalogueId, meta.itemId),
+          chunkKey: meta.chunkKey,
+          pageNum: meta.pageNum,
+          score: h.score,
+          hamming: h.hamming,
+        };
+      })
+      .filter((x): x is VectorSearchHit => x !== null);
+  }
+
+  getStats(): VectorStoreStats {
+    const counts = this.db
+      .prepare(
+        `SELECT
+           COUNT(*) AS total,
+           COALESCE(SUM(CASE WHEN deleted = 0 THEN 1 ELSE 0 END), 0) AS active
+         FROM vector_slots`,
+      )
+      .get() as { total: number | bigint; active: number | bigint };
+    const totalSlots = Number(counts.total);
+    const activeVectors = Number(counts.active);
+    const codesBytes = existsSync(this.codesPath) ? readFileSync(this.codesPath).byteLength : 0;
+    const vecsBytes = existsSync(this.vecsPath) ? readFileSync(this.vecsPath).byteLength : 0;
+    return {
+      storeSlug: this.storeSlug,
+      modelSlug: this.modelSlug,
+      dims: this.dims,
+      totalSlots,
+      activeVectors,
+      deletedSlots: Math.max(0, totalSlots - activeVectors),
+      codesBytes,
+      vecsBytes,
+      hasProbe: Boolean(this.manifest && this.manifest.probeVector.length > 0),
+    };
+  }
+
+  close(): void {
+    try {
+      this.db.close();
+    } catch {
+      // ignore close errors
+    }
+  }
+}

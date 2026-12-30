@@ -9,6 +9,8 @@ import type {
   UnifiedLibraryQuery,
 } from '../types.ts';
 import type { CatalogService } from '../catalog-service.ts';
+import { fuseReciprocalRank } from '../embeddings/hybrid-ranker.ts';
+import { SemanticService } from '../embeddings/semantic-service.ts';
 import { mergeUnifiedQualifiers } from '../query-parser.ts';
 import { ArxivProvider } from './arxiv-provider.ts';
 import { GutenbergProvider } from './gutenberg-provider.ts';
@@ -19,11 +21,13 @@ export class LibraryHub {
   readonly arxiv: ArxivProvider;
   readonly gutenberg: GutenbergProvider;
   readonly personal: PersonalProvider;
+  readonly semantic: SemanticService;
 
   constructor(options: {
     service: CatalogService;
     gutenbergCsvPath?: string;
     personalDirs?: string[];
+    semanticService?: SemanticService;
   }) {
     this.service = options.service;
     this.arxiv = new ArxivProvider(options.service);
@@ -41,6 +45,25 @@ export class LibraryHub {
       cacheDir: options.service.cacheDir,
       passageStore: options.service.passageStore,
       initialDirs: options.personalDirs ?? envDirs,
+    });
+    this.semantic =
+      options.semanticService ??
+      new SemanticService({
+        cacheDir: options.service.cacheDir,
+        passageStore: options.service.passageStore,
+      });
+    this.semantic.attachQuerySource({
+      querySlice: async (slice) => {
+        const res = await this.queryItems({
+          sources: slice.catalogue ? [slice.catalogue] : undefined,
+          facet: slice.facet,
+          publishedAfter: slice.publishedAfter,
+          pageSize: slice.pageSize,
+          offset: slice.offset,
+          searchMode: 'keyword',
+        });
+        return { items: res.items, hasMore: res.hasMore };
+      },
     });
   }
 
@@ -99,6 +122,116 @@ export class LibraryHub {
         total: 0,
         hasMore: false,
         queryTimeMs: Date.now() - start,
+        searchModeUsed: 'keyword',
+      };
+    }
+
+    const requestedMode = query.searchMode ?? 'keyword';
+    if (requestedMode !== 'keyword' && query.q?.trim()) {
+      const semanticOutcome = await this.semantic.semanticSearch({
+        q: query.q,
+        catalogueIds: targets,
+        topK: Math.min(200, Math.max(40, (offset + pageSize) * 2)),
+      });
+
+      if (!('fallbackReason' in semanticOutcome)) {
+        const hydrateCanonical = async (canonicalId: string): Promise<LibraryItem | null> => {
+          const colon = canonicalId.indexOf(':');
+          if (colon === -1) return null;
+          const catId = canonicalId.slice(0, colon);
+          const rawId = canonicalId.slice(colon + 1);
+          const item = await this.getItem(catId, rawId);
+          if (!item) return null;
+          if (query.formats && query.formats.length > 0 && !query.formats.includes(item.format)) {
+            return null;
+          }
+          if (query.downloadedOnly && !item.downloaded) return null;
+          if (query.excludeDownloaded && item.downloaded) return null;
+          if (
+            query.language &&
+            (!item.language || !item.language.toLowerCase().includes(query.language.toLowerCase()))
+          ) {
+            return null;
+          }
+          if (
+            query.facet &&
+            !item.tags.some((t) => t.toLowerCase().includes(query.facet!.toLowerCase())) &&
+            item.format.toLowerCase() !== query.facet.toLowerCase()
+          ) {
+            return null;
+          }
+          if (query.publishedAfter && (!item.publishedDate || item.publishedDate < query.publishedAfter)) {
+            return null;
+          }
+          if (query.publishedBefore && (!item.publishedDate || item.publishedDate > query.publishedBefore)) {
+            return null;
+          }
+          return item;
+        };
+
+        if (requestedMode === 'semantic') {
+          const seen = new Set<string>();
+          const ordered: LibraryItem[] = [];
+          for (const hit of semanticOutcome.hits) {
+            if (seen.has(hit.canonicalId)) continue;
+            seen.add(hit.canonicalId);
+            const item = await hydrateCanonical(hit.canonicalId);
+            if (item) ordered.push(item);
+          }
+          const items = ordered.slice(offset, offset + pageSize);
+          return {
+            items,
+            page,
+            pageSize,
+            total: ordered.length,
+            hasMore: offset + items.length < ordered.length,
+            queryTimeMs: Date.now() - start,
+            searchModeUsed: 'semantic',
+          };
+        }
+
+        // Hybrid RRF fusion
+        const kwRes = await this.queryItems({
+          ...query,
+          searchMode: 'keyword',
+          page: 1,
+          offset: 0,
+          pageSize: Math.min(100, Math.max(pageSize, offset + pageSize)),
+        });
+        const kwMap = new Map(kwRes.items.map((it) => [it.canonicalId, it]));
+        const fused = fuseReciprocalRank({
+          keywordCanonicalIds: kwRes.items.map((it) => it.canonicalId),
+          semanticHits: semanticOutcome.hits,
+        });
+        const ordered: LibraryItem[] = [];
+        for (const ranked of fused) {
+          const existing = kwMap.get(ranked.canonicalId);
+          if (existing) {
+            ordered.push(existing);
+          } else {
+            const hydrated = await hydrateCanonical(ranked.canonicalId);
+            if (hydrated) ordered.push(hydrated);
+          }
+        }
+        const items = ordered.slice(offset, offset + pageSize);
+        return {
+          items,
+          page,
+          pageSize,
+          total: ordered.length,
+          hasMore: offset + items.length < ordered.length,
+          queryTimeMs: Date.now() - start,
+          matchedPassages: kwRes.matchedPassages,
+          searchModeUsed: 'hybrid',
+        };
+      }
+
+      // Graceful fallback to keyword search when no model or index is ready
+      const fallbackRes = await this.queryItems({ ...query, searchMode: 'keyword' });
+      return {
+        ...fallbackRes,
+        searchModeUsed: 'keyword',
+        semanticFallbackReason: semanticOutcome.fallbackReason,
       };
     }
 
@@ -281,6 +414,13 @@ export class LibraryHub {
   }
 
   dispose(): void {
+    void this.semantic.dispose();
+    this.gutenberg.close();
+    this.personal.close();
+  }
+
+  async disposeAsync(): Promise<void> {
+    await this.semantic.dispose();
     this.gutenberg.close();
     this.personal.close();
   }

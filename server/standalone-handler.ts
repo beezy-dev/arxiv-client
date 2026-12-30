@@ -1,15 +1,23 @@
 import { existsSync } from 'node:fs';
 import path from 'node:path';
 import type {
+  ArxivPaper,
   ItemFormat,
   PaperQuery,
   PaperSearchField,
   PaperSortOrder,
   PdfSource,
+  SearchMode,
   UnifiedLibraryQuery,
 } from './types.ts';
 import type { CatalogService } from './catalog-service.ts';
 import { LibraryHub } from './catalogues/library-hub.ts';
+import type { ModelArtifactFormat } from './embeddings/model-catalog.ts';
+import {
+  LicenseAcknowledgementRequiredError,
+  UnknownModelError,
+} from './embeddings/model-downloader.ts';
+import type { IndexingTier, SemanticSettings } from './embeddings/semantic-service.ts';
 import { renderSkillMarkdown } from './agent-skill.ts';
 import { handleMcpMessage } from './mcp-server.ts';
 import {
@@ -46,6 +54,7 @@ const VALID_SORTS = new Set<PaperSortOrder>([
   'id_desc',
 ]);
 const VALID_PDF_SOURCES = new Set<PdfSource>(['auto', 'arxiv', 'gcs']);
+const VALID_SEARCH_MODES = new Set<SearchMode>(['keyword', 'semantic', 'hybrid']);
 
 const MIME_TYPES: Record<string, string> = {
   '.html': 'text/html; charset=utf-8',
@@ -255,6 +264,7 @@ function jsonResponse(payload: unknown, status = 200): Response {
 function parsePaperQuery(params: URLSearchParams): PaperQuery {
   const fieldParam = params.get('field') as PaperSearchField | null;
   const sortParam = params.get('sort') as PaperSortOrder | null;
+  const modeParam = params.get('searchMode') as SearchMode | null;
   const pageRaw = Number(params.get('page') ?? '1');
   const pageSizeRaw = Number(params.get('pageSize') ?? '20');
   const offsetRaw = params.get('offset');
@@ -282,6 +292,7 @@ function parsePaperQuery(params: URLSearchParams): PaperQuery {
       params.get('downloadedOnly') === 'true' ||
       params.get('downloadedOnly') === '1',
     sort: sortParam && VALID_SORTS.has(sortParam) ? sortParam : undefined,
+    searchMode: modeParam && VALID_SEARCH_MODES.has(modeParam) ? modeParam : 'keyword',
     page: Number.isFinite(pageRaw) && pageRaw >= 1 ? Math.floor(pageRaw) : 1,
     pageSize:
       Number.isFinite(pageSizeRaw) && pageSizeRaw >= 1
@@ -298,6 +309,7 @@ const VALID_FORMATS = new Set<ItemFormat>(['pdf', 'epub', 'txt', 'md', 'html']);
 
 function parseUnifiedQuery(params: URLSearchParams): UnifiedLibraryQuery {
   const sortParam = params.get('sort') as PaperSortOrder | null;
+  const modeParam = params.get('searchMode') as SearchMode | null;
   const pageRaw = Number(params.get('page') ?? '1');
   const pageSizeRaw = Number(params.get('pageSize') ?? '20');
   const offsetRaw = params.get('offset');
@@ -337,6 +349,7 @@ function parseUnifiedQuery(params: URLSearchParams): UnifiedLibraryQuery {
       params.get('downloadedOnly') === 'true' ||
       params.get('downloadedOnly') === '1',
     sort: sortParam && VALID_SORTS.has(sortParam) ? sortParam : undefined,
+    searchMode: modeParam && VALID_SEARCH_MODES.has(modeParam) ? modeParam : 'keyword',
     page: Number.isFinite(pageRaw) && pageRaw >= 1 ? Math.floor(pageRaw) : 1,
     pageSize:
       Number.isFinite(pageSizeRaw) && pageSizeRaw >= 1
@@ -574,6 +587,85 @@ export function createStandaloneFetchHandler(
           return jsonResponse(scan, 200);
         }
 
+        if (method === 'GET' && pathname === '/api/semantic/status') {
+          return jsonResponse(hub.semantic.getStatus(), 200);
+        }
+
+        if (method === 'GET' && pathname === '/api/semantic/models') {
+          return jsonResponse({ models: hub.semantic.listModels() }, 200);
+        }
+
+        if (
+          method === 'POST' &&
+          pathname.startsWith('/api/semantic/models/') &&
+          pathname.endsWith('/download')
+        ) {
+          const slug = decodeURIComponent(
+            pathname.slice('/api/semantic/models/'.length, -'/download'.length),
+          );
+          let body: { format?: ModelArtifactFormat; acceptNonCommercialLicense?: boolean } = {};
+          try {
+            body = (await request.json()) as {
+              format?: ModelArtifactFormat;
+              acceptNonCommercialLicense?: boolean;
+            };
+          } catch {
+            body = {};
+          }
+          const manifest = await hub.semantic.downloadModel(slug, {
+            format: body.format,
+            acceptNonCommercialLicense: Boolean(body.acceptNonCommercialLicense),
+          });
+          return jsonResponse(
+            { manifest, status: hub.semantic.getStatus() },
+            200,
+          );
+        }
+
+        if (method === 'POST' && pathname === '/api/semantic/settings') {
+          let body: Partial<SemanticSettings>;
+          try {
+            body = (await request.json()) as Partial<SemanticSettings>;
+          } catch {
+            return jsonResponse({ error: 'Invalid JSON request body.' }, 400);
+          }
+          const settings = hub.semantic.updateSettings(body);
+          return jsonResponse({ settings, status: hub.semantic.getStatus() }, 200);
+        }
+
+        if (method === 'POST' && pathname === '/api/semantic/index') {
+          let body: {
+            tier?: IndexingTier;
+            catalogue?: string;
+            facet?: string;
+            months?: number;
+            maxItems?: number;
+          } = {};
+          try {
+            body = (await request.json()) as typeof body;
+          } catch {
+            body = {};
+          }
+          const tier: IndexingTier =
+            body.tier === 'slice' || body.tier === 'archive' ? body.tier : 'downloaded';
+          const job = hub.semantic.startIndexing({
+            tier,
+            catalogue: body.catalogue,
+            facet: body.facet,
+            months: body.months,
+            maxItems: body.maxItems,
+          });
+          return jsonResponse(job, 202);
+        }
+
+        if (method === 'POST' && pathname === '/api/semantic/index/pause') {
+          return jsonResponse(hub.semantic.pauseIndexing(), 200);
+        }
+
+        if (method === 'POST' && pathname === '/api/semantic/index/cancel') {
+          return jsonResponse(hub.semantic.cancelIndexing(), 200);
+        }
+
         if (method === 'GET' && pathname === '/api/status') {
           return jsonResponse(service.getStatus(), 200);
         }
@@ -634,6 +726,54 @@ export function createStandaloneFetchHandler(
 
         if (method === 'GET' && pathname === '/api/papers') {
           const query = parsePaperQuery(url.searchParams);
+          if (query.searchMode && query.searchMode !== 'keyword' && query.q?.trim()) {
+            const unified = await hub.queryItems({
+              q: query.q,
+              sources: ['arxiv'],
+              facet: query.category,
+              author: query.author,
+              title: query.title,
+              yearMonth: query.yearMonth,
+              publishedAfter: query.publishedAfter,
+              publishedBefore: query.publishedBefore,
+              hasDoi: query.hasDoi,
+              noDoi: query.noDoi,
+              hasJournal: query.hasJournal,
+              noJournal: query.noJournal,
+              downloadedOnly: query.downloadedOnly,
+              sort: query.sort,
+              searchMode: query.searchMode,
+              page: query.page,
+              pageSize: query.pageSize,
+              offset: query.offset,
+            });
+            const papers = unified.items
+              .map((it) => it.metadata?.paper as ArxivPaper | undefined)
+              .filter((p): p is ArxivPaper => Boolean(p));
+            const matchedById: Record<string, NonNullable<typeof unified.matchedPassages>[string]> = {};
+            if (unified.matchedPassages) {
+              for (const [key, val] of Object.entries(unified.matchedPassages)) {
+                matchedById[key.startsWith('arxiv:') ? key.slice('arxiv:'.length) : key] = val;
+              }
+            }
+            return jsonResponse(
+              {
+                items: papers,
+                page: unified.page,
+                pageSize: unified.pageSize,
+                total: unified.total,
+                hasMore: unified.hasMore,
+                mode: service.getStatus().mode,
+                partial: false,
+                queryTimeMs: unified.queryTimeMs,
+                matchedPassages:
+                  Object.keys(matchedById).length > 0 ? matchedById : undefined,
+                searchModeUsed: unified.searchModeUsed,
+                semanticFallbackReason: unified.semanticFallbackReason,
+              },
+              200,
+            );
+          }
           const result = await service.queryPapers(query);
           return jsonResponse(result, 200);
         }
@@ -706,6 +846,12 @@ export function createStandaloneFetchHandler(
       } catch (error) {
         if (error instanceof InvalidArxivIdError) {
           return jsonResponse({ error: error.message }, 400);
+        }
+        if (error instanceof LicenseAcknowledgementRequiredError) {
+          return jsonResponse({ error: error.message, code: 'LICENSE_ACK_REQUIRED' }, 400);
+        }
+        if (error instanceof UnknownModelError) {
+          return jsonResponse({ error: error.message }, 404);
         }
         const message = error instanceof Error ? error.message : String(error);
         const isClientError =

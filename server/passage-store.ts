@@ -4,6 +4,7 @@ import type {
   CatalogueId,
   DocumentMarkdownResponse,
   ExtractedPageMarkdown,
+  PassageChunkRow,
   PassageMatch,
   PassageSearchResponse,
 } from './types.ts';
@@ -673,6 +674,54 @@ export class PassageStore {
       }
       this.pruneOrphanedChunks();
     });
+  }
+
+  listAllPassageChunks(
+    options: { catalogueId?: string; limit?: number; offset?: number } = {},
+  ): PassageChunkRow[] {
+    const limit = Math.min(500, Math.max(1, Math.floor(options.limit ?? 100)));
+    const offset = Math.max(0, Math.floor(options.offset ?? 0));
+    const where: string[] = [];
+    const params: unknown[] = [];
+
+    if (options.catalogueId) {
+      where.push('co.catalogue_id = ?');
+      params.push(options.catalogueId);
+    }
+
+    const whereSql = where.length > 0 ? `WHERE ${where.join(' AND ')}` : '';
+    const rows = this.db
+      .prepare(
+        `SELECT
+           co.catalogue_id,
+           co.item_id,
+           co.version,
+           co.page_num,
+           cc.content_key,
+           cc.text
+         FROM content_occurrences co
+         INNER JOIN content_chunks cc ON cc.id = co.chunk_id
+         ${whereSql}
+         ORDER BY co.id ASC
+         LIMIT ? OFFSET ?`,
+      )
+      .all(...params, limit, offset) as Array<{
+      catalogue_id: string;
+      item_id: string;
+      version: string;
+      page_num: number;
+      content_key: string;
+      text: string;
+    }>;
+
+    return rows.map((r) => ({
+      catalogueId: r.catalogue_id,
+      itemId: r.item_id,
+      version: r.version,
+      pageNum: Number(r.page_num),
+      contentKey: r.content_key,
+      text: r.text,
+    }));
   }
 
   getStats(): PassageStoreStats {

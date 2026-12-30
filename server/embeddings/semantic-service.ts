@@ -1,0 +1,677 @@
+import { existsSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
+import path from 'node:path';
+import type { CatalogueId, LibraryItem, PassageStoreLike } from '../types.ts';
+import {
+  detectComputeEnvironment,
+  type BackendKind,
+  type ComputeEnvironmentInfo,
+  type EmbeddingBackend,
+} from './backend.ts';
+import { LlamaCppBackend } from './llama-cpp-backend.ts';
+import {
+  BUILTIN_EMBEDDING_MODELS,
+  getModelSpec,
+  makeVectorStoreSlug,
+  type EmbeddingModelSpec,
+  type ModelArtifactFormat,
+} from './model-catalog.ts';
+import {
+  ModelDownloader,
+  UnknownModelError,
+  type ModelDownloadState,
+} from './model-downloader.ts';
+import { OnnxEmbeddingBackend } from './onnx-backend.ts';
+import {
+  DEFAULT_PROBE_TEXT,
+  VectorStore,
+  type VectorSearchHit,
+  type VectorStoreStats,
+} from './vector-store.ts';
+
+export type IndexingTier = 'downloaded' | 'slice' | 'archive';
+
+export interface SemanticSettings {
+  activeModelSlug: string;
+  activeDims: number;
+  preferredBackend: 'auto' | BackendKind;
+}
+
+export interface SemanticIndexJobStatus {
+  state: 'idle' | 'running' | 'paused' | 'completed' | 'cancelled' | 'error';
+  tier: IndexingTier | null;
+  modelSlug: string | null;
+  processed: number;
+  embedded: number;
+  skipped: number;
+  totalEstimate: number | null;
+  error: string | null;
+  startedAt: string | null;
+  finishedAt: string | null;
+}
+
+export interface EmbeddingModelView extends EmbeddingModelSpec {
+  installed: boolean;
+  installedFormat: ModelArtifactFormat | null;
+  downloadState: ModelDownloadState;
+  vectorStats: VectorStoreStats | null;
+}
+
+export interface SemanticStatusResponse {
+  environment: ComputeEnvironmentInfo;
+  settings: SemanticSettings;
+  activeModelInstalled: boolean;
+  activeVectorStats: VectorStoreStats | null;
+  indexing: SemanticIndexJobStatus;
+}
+
+export type SemanticBackendFactory = (options: {
+  spec: EmbeddingModelSpec;
+  dims: number;
+  modelDir: string;
+  format: ModelArtifactFormat;
+  env: ComputeEnvironmentInfo;
+  preferredBackend: 'auto' | BackendKind;
+  cacheDir: string;
+}) => EmbeddingBackend;
+
+export interface SemanticQuerySource {
+  querySlice(options: {
+    catalogue?: CatalogueId;
+    facet?: string;
+    publishedAfter?: string;
+    pageSize: number;
+    offset: number;
+  }): Promise<{ items: LibraryItem[]; hasMore: boolean }>;
+}
+
+const DEFAULT_SETTINGS: SemanticSettings = {
+  activeModelSlug: 'qwen3-embedding-0.6b',
+  activeDims: 512,
+  preferredBackend: 'auto',
+};
+
+function yieldEventLoop(): Promise<void> {
+  return new Promise((resolve) => setTimeout(resolve, 0));
+}
+
+export interface SemanticServiceOptions {
+  cacheDir: string;
+  passageStore: PassageStoreLike;
+  querySource?: SemanticQuerySource;
+  backendFactory?: SemanticBackendFactory;
+  environment?: ComputeEnvironmentInfo;
+}
+
+export class SemanticService {
+  readonly cacheDir: string;
+  readonly settingsPath: string;
+  readonly downloader: ModelDownloader;
+  private readonly passageStore: PassageStoreLike;
+  private querySource?: SemanticQuerySource;
+  private readonly backendFactory: SemanticBackendFactory;
+  private readonly envOverride?: ComputeEnvironmentInfo;
+
+  private settings: SemanticSettings;
+  private readonly stores = new Map<string, VectorStore>();
+  private activeBackend: EmbeddingBackend | null = null;
+  private activeBackendKey: string | null = null;
+
+  private indexStatus: SemanticIndexJobStatus = {
+    state: 'idle',
+    tier: null,
+    modelSlug: null,
+    processed: 0,
+    embedded: 0,
+    skipped: 0,
+    totalEstimate: null,
+    error: null,
+    startedAt: null,
+    finishedAt: null,
+  };
+  private indexAbort = false;
+  private indexPause = false;
+  private activeIndexTask: Promise<void> | null = null;
+
+  constructor(options: SemanticServiceOptions) {
+    this.cacheDir = options.cacheDir;
+    this.settingsPath = path.join(this.cacheDir, 'embeddings-settings.json');
+    this.downloader = new ModelDownloader(this.cacheDir);
+    this.passageStore = options.passageStore;
+    this.querySource = options.querySource;
+    this.envOverride = options.environment;
+    this.settings = this.loadSettings();
+
+    this.backendFactory =
+      options.backendFactory ??
+      (({ spec, dims, modelDir, format, env, preferredBackend, cacheDir }) => {
+        const useLlama =
+          preferredBackend === 'llama-cpp' ||
+          (preferredBackend === 'auto' && format === 'gguf') ||
+          (preferredBackend === 'auto' && !env.onnxRuntimeAvailable && env.llamaServerAvailable && format === 'gguf');
+
+        if (useLlama) {
+          const ggufFile = spec.artifacts
+            .find((a) => a.format === 'gguf')
+            ?.files[0]?.name;
+          return new LlamaCppBackend({
+            model: spec,
+            ggufPath: ggufFile ? path.join(modelDir, ggufFile) : undefined,
+            device: env.selectedDevice,
+            dims,
+            cacheDir,
+          });
+        }
+        return new OnnxEmbeddingBackend({
+          model: spec,
+          modelDir,
+          device: env.selectedDevice,
+          dims,
+          cacheDir,
+        });
+      });
+  }
+
+  attachQuerySource(source: SemanticQuerySource): void {
+    this.querySource = source;
+  }
+
+  private loadSettings(): SemanticSettings {
+    if (!existsSync(this.settingsPath)) {
+      return { ...DEFAULT_SETTINGS };
+    }
+    try {
+      const parsed = JSON.parse(
+        readFileSync(this.settingsPath, 'utf8'),
+      ) as Partial<SemanticSettings>;
+      const spec = getModelSpec(parsed.activeModelSlug ?? DEFAULT_SETTINGS.activeModelSlug);
+      const slug = spec?.slug ?? DEFAULT_SETTINGS.activeModelSlug;
+      const dims =
+        spec && typeof parsed.activeDims === 'number' && spec.supportedDims.includes(parsed.activeDims)
+          ? parsed.activeDims
+          : spec?.defaultDims ?? DEFAULT_SETTINGS.activeDims;
+      const preferredBackend =
+        parsed.preferredBackend === 'onnx' ||
+        parsed.preferredBackend === 'llama-cpp' ||
+        parsed.preferredBackend === 'http-openai' ||
+        parsed.preferredBackend === 'mlx'
+          ? parsed.preferredBackend
+          : 'auto';
+      return { activeModelSlug: slug, activeDims: dims, preferredBackend };
+    } catch {
+      return { ...DEFAULT_SETTINGS };
+    }
+  }
+
+  private saveSettings(next: SemanticSettings): void {
+    const tmp = `${this.settingsPath}.tmp-${process.pid}-${Date.now()}`;
+    writeFileSync(tmp, JSON.stringify(next, null, 2), 'utf8');
+    renameSync(tmp, this.settingsPath);
+    this.settings = next;
+  }
+
+  getEnvironment(): ComputeEnvironmentInfo {
+    return this.envOverride ?? detectComputeEnvironment({ cacheDir: this.cacheDir });
+  }
+
+  getStore(modelSlug: string, dims: number): VectorStore {
+    const key = makeVectorStoreSlug(modelSlug, dims);
+    let store = this.stores.get(key);
+    if (!store) {
+      const spec = getModelSpec(modelSlug);
+      store = new VectorStore({
+        cacheDir: this.cacheDir,
+        modelSlug,
+        dims,
+        pooling: spec?.pooling,
+        queryPrefix: spec?.queryPrefix,
+        documentPrefix: spec?.documentPrefix,
+      });
+      this.stores.set(key, store);
+    }
+    return store;
+  }
+
+  private hasVectorFiles(modelSlug: string, dims: number): boolean {
+    const key = makeVectorStoreSlug(modelSlug, dims);
+    return existsSync(path.join(this.cacheDir, 'vectors', key, 'slots.sqlite'));
+  }
+
+  getStatus(): SemanticStatusResponse {
+    const env = this.getEnvironment();
+    const activeInstalled =
+      this.downloader.isInstalled(this.settings.activeModelSlug) ||
+      this.backendFactoryHasCustomModel();
+    const stats = this.hasVectorFiles(this.settings.activeModelSlug, this.settings.activeDims)
+      ? this.getStore(this.settings.activeModelSlug, this.settings.activeDims).getStats()
+      : null;
+
+    return {
+      environment: env,
+      settings: { ...this.settings },
+      activeModelInstalled: activeInstalled,
+      activeVectorStats: stats,
+      indexing: { ...this.indexStatus },
+    };
+  }
+
+  private backendFactoryHasCustomModel(): boolean {
+    // When running via injected backendFactory in tests, treat installed manifest OR existing vector store as ready.
+    return false;
+  }
+
+  listModels(): EmbeddingModelView[] {
+    return BUILTIN_EMBEDDING_MODELS.map((spec) => {
+      const manifest = this.downloader.getInstalledManifest(spec.slug);
+      const dims =
+        spec.slug === this.settings.activeModelSlug
+          ? this.settings.activeDims
+          : spec.defaultDims;
+      const stats = this.hasVectorFiles(spec.slug, dims)
+        ? this.getStore(spec.slug, dims).getStats()
+        : null;
+      return {
+        ...spec,
+        installed: manifest !== null,
+        installedFormat: manifest?.format ?? null,
+        downloadState: this.downloader.getDownloadState(spec.slug),
+        vectorStats: stats,
+      };
+    });
+  }
+
+  updateSettings(patch: Partial<SemanticSettings>): SemanticSettings {
+    const nextSlug = patch.activeModelSlug ?? this.settings.activeModelSlug;
+    const spec = getModelSpec(nextSlug);
+    if (!spec) {
+      throw new UnknownModelError(nextSlug);
+    }
+    const nextDims =
+      patch.activeDims !== undefined
+        ? spec.supportedDims.includes(patch.activeDims)
+          ? patch.activeDims
+          : (() => {
+              throw new Error(
+                `Invalid dimension ${patch.activeDims} for '${spec.slug}'. Supported: ${spec.supportedDims.join(', ')}`,
+              );
+            })()
+        : nextSlug !== this.settings.activeModelSlug
+          ? spec.defaultDims
+          : this.settings.activeDims;
+
+    const preferredBackend = patch.preferredBackend ?? this.settings.preferredBackend;
+    const next: SemanticSettings = {
+      activeModelSlug: spec.slug,
+      activeDims: nextDims,
+      preferredBackend,
+    };
+    this.saveSettings(next);
+    return { ...next };
+  }
+
+  async downloadModel(
+    slug: string,
+    options: {
+      format?: ModelArtifactFormat;
+      acceptNonCommercialLicense?: boolean;
+      fetchImpl?: typeof fetch;
+    } = {},
+  ) {
+    return this.downloader.download(slug, options);
+  }
+
+  private async ensureBackend(): Promise<{ backend: EmbeddingBackend; store: VectorStore; spec: EmbeddingModelSpec }> {
+    const spec = getModelSpec(this.settings.activeModelSlug);
+    if (!spec) throw new UnknownModelError(this.settings.activeModelSlug);
+    const dims = this.settings.activeDims;
+    const env = this.getEnvironment();
+    const manifest = this.downloader.getInstalledManifest(spec.slug);
+    const format: ModelArtifactFormat = manifest?.format ?? spec.artifacts[0].format;
+    const key = `${spec.slug}:${dims}:${this.settings.preferredBackend}:${format}`;
+
+    if (!this.activeBackend || this.activeBackendKey !== key) {
+      if (this.activeBackend) {
+        await this.activeBackend.unload();
+      }
+      this.activeBackend = this.backendFactory({
+        spec,
+        dims,
+        modelDir: this.downloader.getModelDir(spec.slug),
+        format,
+        env,
+        preferredBackend: this.settings.preferredBackend,
+        cacheDir: this.cacheDir,
+      });
+      this.activeBackendKey = key;
+    }
+
+    await this.activeBackend.load();
+    const store = this.getStore(spec.slug, dims);
+
+    // Validate probe vector stamp against existing vectors (or initialize stamp on first use)
+    const [probe] = await this.activeBackend.embedBatch([DEFAULT_PROBE_TEXT], 'document');
+    if (store.getStats().hasProbe) {
+      store.validateProbe(probe);
+    } else if (probe) {
+      store.setProbeVector(probe, {
+        pooling: spec.pooling,
+        queryPrefix: spec.queryPrefix,
+        documentPrefix: spec.documentPrefix,
+      });
+    }
+
+    return { backend: this.activeBackend, store, spec };
+  }
+
+  async semanticSearch(options: {
+    q: string;
+    catalogueIds?: CatalogueId[];
+    allowedCanonicalIds?: ReadonlySet<string>;
+    topK?: number;
+    shortlistK?: number;
+  }): Promise<
+    | {
+        hits: VectorSearchHit[];
+        modelSlug: string;
+        dims: number;
+        queryTimeMs: number;
+      }
+    | { fallbackReason: string }
+  > {
+    const start = Date.now();
+    const query = options.q.trim();
+    if (!query) {
+      return { fallbackReason: 'Empty query.' };
+    }
+
+    const storeExists = this.hasVectorFiles(
+      this.settings.activeModelSlug,
+      this.settings.activeDims,
+    );
+    if (!storeExists) {
+      return {
+        fallbackReason: `No semantic index built yet for ${this.settings.activeModelSlug} (${this.settings.activeDims}d).`,
+      };
+    }
+
+    const store = this.getStore(this.settings.activeModelSlug, this.settings.activeDims);
+    if (store.getStats().activeVectors === 0) {
+      return {
+        fallbackReason: `Semantic vector store for ${this.settings.activeModelSlug} is empty.`,
+      };
+    }
+
+    try {
+      const { backend } = await this.ensureBackend();
+      const [queryVector] = await backend.embedBatch([query], 'query');
+      if (!queryVector) {
+        return { fallbackReason: 'Embedding backend returned no vector.' };
+      }
+      const hits = store.search(queryVector, {
+        topK: options.topK ?? 30,
+        shortlistK: options.shortlistK ?? 480,
+        catalogueIds: options.catalogueIds,
+        allowedCanonicalIds: options.allowedCanonicalIds,
+      });
+      return {
+        hits,
+        modelSlug: this.settings.activeModelSlug,
+        dims: this.settings.activeDims,
+        queryTimeMs: Date.now() - start,
+      };
+    } catch (err) {
+      return {
+        fallbackReason: err instanceof Error ? err.message : String(err),
+      };
+    }
+  }
+
+  startIndexing(options: {
+    tier: IndexingTier;
+    catalogue?: CatalogueId;
+    facet?: string;
+    months?: number;
+    maxItems?: number;
+  }): SemanticIndexJobStatus {
+    if (this.activeIndexTask) {
+      return { ...this.indexStatus };
+    }
+
+    this.indexAbort = false;
+    this.indexPause = false;
+    this.indexStatus = {
+      state: 'running',
+      tier: options.tier,
+      modelSlug: this.settings.activeModelSlug,
+      processed: 0,
+      embedded: 0,
+      skipped: 0,
+      totalEstimate: null,
+      error: null,
+      startedAt: new Date().toISOString(),
+      finishedAt: null,
+    };
+
+    const task = this.runIndexJob(options)
+      .catch((err) => {
+        if (this.indexAbort) {
+          this.indexStatus.state = 'cancelled';
+        } else {
+          this.indexStatus.state = 'error';
+          this.indexStatus.error = err instanceof Error ? err.message : String(err);
+        }
+        this.indexStatus.finishedAt = new Date().toISOString();
+      })
+      .finally(() => {
+        if (this.activeIndexTask === task) {
+          this.activeIndexTask = null;
+        }
+      });
+
+    this.activeIndexTask = task;
+    return { ...this.indexStatus };
+  }
+
+  private async waitIfPaused(): Promise<void> {
+    while (this.indexPause && !this.indexAbort) {
+      this.indexStatus.state = 'paused';
+      await new Promise((r) => setTimeout(r, 50));
+    }
+    if (!this.indexAbort && this.indexStatus.state === 'paused') {
+      this.indexStatus.state = 'running';
+    }
+  }
+
+  private async runIndexJob(options: {
+    tier: IndexingTier;
+    catalogue?: CatalogueId;
+    facet?: string;
+    months?: number;
+    maxItems?: number;
+  }): Promise<void> {
+    const { backend, store } = await this.ensureBackend();
+    const batchSize = 16;
+
+    const flushBatch = async (
+      pending: Array<{
+        catalogueId: CatalogueId;
+        itemId: string;
+        chunkKey: string;
+        pageNum: number;
+        text: string;
+      }>,
+    ) => {
+      if (pending.length === 0) return;
+      await this.waitIfPaused();
+      if (this.indexAbort) return;
+
+      const vecs = await backend.embedBatch(
+        pending.map((p) => p.text),
+        'document',
+        { yieldPoint: yieldEventLoop },
+      );
+      store.upsertVectors(
+        pending.map((p, idx) => ({
+          catalogueId: p.catalogueId,
+          itemId: p.itemId,
+          chunkKey: p.chunkKey,
+          pageNum: p.pageNum,
+          vector: vecs[idx],
+        })),
+      );
+      this.indexStatus.embedded += pending.length;
+      pending.length = 0;
+      await yieldEventLoop();
+    };
+
+    if (options.tier === 'downloaded') {
+      const pageLimit = 100;
+      let offset = 0;
+      const maxItems = options.maxItems ?? Number.POSITIVE_INFINITY;
+      const pending: Array<{
+        catalogueId: CatalogueId;
+        itemId: string;
+        chunkKey: string;
+        pageNum: number;
+        text: string;
+      }> = [];
+
+      while (!this.indexAbort && this.indexStatus.processed < maxItems) {
+        await this.waitIfPaused();
+        const rows = this.passageStore.listAllPassageChunks({
+          catalogueId: options.catalogue,
+          limit: pageLimit,
+          offset,
+        });
+        if (rows.length === 0) break;
+
+        for (const row of rows) {
+          if (this.indexAbort || this.indexStatus.processed >= maxItems) break;
+          this.indexStatus.processed += 1;
+          if (store.hasKey(row.catalogueId, row.itemId, row.contentKey)) {
+            this.indexStatus.skipped += 1;
+            continue;
+          }
+          pending.push({
+            catalogueId: row.catalogueId,
+            itemId: row.itemId,
+            chunkKey: row.contentKey,
+            pageNum: row.pageNum,
+            text: row.text,
+          });
+          if (pending.length >= batchSize) {
+            await flushBatch(pending);
+          }
+        }
+        offset += rows.length;
+        if (rows.length < pageLimit) break;
+      }
+      await flushBatch(pending);
+    } else {
+      if (!this.querySource) {
+        throw new Error('Library query source is not attached for metadata indexing.');
+      }
+      const cap =
+        options.tier === 'slice'
+          ? Math.max(1, options.maxItems ?? 2000)
+          : Math.max(1, options.maxItems ?? 100_000);
+      let publishedAfter: string | undefined;
+      if (options.tier === 'slice' && options.months && options.months > 0) {
+        const dt = new Date();
+        dt.setUTCMonth(dt.getUTCMonth() - options.months);
+        publishedAfter = dt.toISOString().slice(0, 10);
+      }
+
+      let offset = 0;
+      const pending: Array<{
+        catalogueId: CatalogueId;
+        itemId: string;
+        chunkKey: string;
+        pageNum: number;
+        text: string;
+      }> = [];
+
+      while (!this.indexAbort && this.indexStatus.processed < cap) {
+        await this.waitIfPaused();
+        const pageSize = Math.min(100, cap - this.indexStatus.processed);
+        const res = await this.querySource.querySlice({
+          catalogue: options.catalogue,
+          facet: options.facet,
+          publishedAfter,
+          pageSize,
+          offset,
+        });
+        if (res.items.length === 0) break;
+
+        for (const item of res.items) {
+          if (this.indexAbort || this.indexStatus.processed >= cap) break;
+          this.indexStatus.processed += 1;
+          const chunkKey = `meta:${item.catalogueId}:${item.id}`;
+          if (store.hasKey(item.catalogueId, item.id, chunkKey)) {
+            this.indexStatus.skipped += 1;
+            continue;
+          }
+          const text = [item.title, item.authors, item.summary]
+            .filter(Boolean)
+            .join('\n');
+          pending.push({
+            catalogueId: item.catalogueId,
+            itemId: item.id,
+            chunkKey,
+            pageNum: 1,
+            text,
+          });
+          if (pending.length >= batchSize) {
+            await flushBatch(pending);
+          }
+        }
+        offset += res.items.length;
+        if (!res.hasMore) break;
+      }
+      await flushBatch(pending);
+    }
+
+    this.indexStatus.state = this.indexAbort ? 'cancelled' : 'completed';
+    this.indexStatus.finishedAt = new Date().toISOString();
+  }
+
+  pauseIndexing(): SemanticIndexJobStatus {
+    if (this.activeIndexTask) {
+      this.indexPause = !this.indexPause;
+      this.indexStatus.state = this.indexPause ? 'paused' : 'running';
+    }
+    return { ...this.indexStatus };
+  }
+
+  cancelIndexing(): SemanticIndexJobStatus {
+    this.indexAbort = true;
+    this.indexPause = false;
+    if (this.activeIndexTask) {
+      this.indexStatus.state = 'cancelled';
+    }
+    return { ...this.indexStatus };
+  }
+
+  async waitForIndexing(): Promise<void> {
+    if (this.activeIndexTask) {
+      await this.activeIndexTask;
+    }
+  }
+
+  async dispose(): Promise<void> {
+    this.indexAbort = true;
+    this.indexPause = false;
+    if (this.activeIndexTask) {
+      await this.activeIndexTask;
+      this.activeIndexTask = null;
+    }
+    if (this.activeBackend) {
+      await this.activeBackend.unload();
+      this.activeBackend = null;
+      this.activeBackendKey = null;
+    }
+    for (const store of this.stores.values()) {
+      store.close();
+    }
+    this.stores.clear();
+  }
+}

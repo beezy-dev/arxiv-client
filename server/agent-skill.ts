@@ -19,6 +19,7 @@ export function renderSkillMarkdown(commandName = 'talamasca-library'): string {
     '',
     '```bash',
     `${commandName} catalogues --json`,
+    `${commandName} semantic --json`,
     `${commandName} library "source:gutenberg sherlock" --limit 5`,
     `${commandName} item --catalogue gutenberg 1342`,
     `${commandName} fetch --catalogue gutenberg 1342 --format epub`,

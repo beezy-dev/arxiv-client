@@ -1,0 +1,171 @@
+import { render, screen, waitFor } from '@testing-library/react';
+import userEvent from '@testing-library/user-event';
+import { beforeEach, describe, expect, it, vi } from 'vitest';
+import { EmbeddingsPanel } from '@/components/EmbeddingsPanel';
+
+const MOCK_STATUS = {
+  environment: {
+    platform: 'linux',
+    arch: 'x64',
+    selectedDevice: 'cuda',
+    availableDevices: ['cuda', 'vulkan', 'cpu'],
+    cpuSimd: ['avx512', 'avx2'],
+    onnxRuntimeAvailable: false,
+    llamaServerAvailable: false,
+    llamaServerPath: null,
+  },
+  settings: {
+    activeModelSlug: 'qwen3-embedding-0.6b',
+    activeDims: 512,
+    preferredBackend: 'auto',
+  },
+  activeModelInstalled: false,
+  activeVectorStats: null,
+  indexing: {
+    state: 'idle',
+    tier: null,
+    modelSlug: null,
+    processed: 0,
+    embedded: 0,
+    skipped: 0,
+    totalEstimate: null,
+    error: null,
+    startedAt: null,
+    finishedAt: null,
+  },
+};
+
+const MOCK_MODELS = [
+  {
+    slug: 'qwen3-embedding-0.6b',
+    name: 'Qwen3-Embedding-0.6B',
+    family: 'qwen3',
+    description: 'Recommended default.',
+    license: 'Apache-2.0',
+    requiresLicenseAck: false,
+    licenseNote: '',
+    nativeDims: 1024,
+    defaultDims: 512,
+    supportedDims: [256, 512, 1024],
+    maxTokens: 32768,
+    pooling: 'last_token',
+    modality: 'text',
+    queryPrefix: '',
+    documentPrefix: '',
+    recommended: true,
+    artifacts: [{ format: 'onnx', totalSizeBytes: 640_000_000, files: [] }],
+    installed: false,
+    installedFormat: null,
+    downloadState: {
+      slug: 'qwen3-embedding-0.6b',
+      status: 'idle',
+      format: 'onnx',
+      bytesDownloaded: 0,
+      totalBytes: 640_000_000,
+      percent: 0,
+      currentFile: null,
+      error: null,
+    },
+    vectorStats: null,
+  },
+  {
+    slug: 'jina-embeddings-v3',
+    name: 'Jina Embeddings v3',
+    family: 'jina',
+    description: 'Multilingual text model.',
+    license: 'CC-BY-NC-4.0',
+    requiresLicenseAck: true,
+    licenseNote: 'Non-commercial.',
+    nativeDims: 1024,
+    defaultDims: 512,
+    supportedDims: [256, 512, 1024],
+    maxTokens: 8192,
+    pooling: 'mean',
+    modality: 'text',
+    queryPrefix: '',
+    documentPrefix: '',
+    artifacts: [{ format: 'onnx', totalSizeBytes: 587_000_000, files: [] }],
+    installed: false,
+    installedFormat: null,
+    downloadState: {
+      slug: 'jina-embeddings-v3',
+      status: 'idle',
+      format: 'onnx',
+      bytesDownloaded: 0,
+      totalBytes: 587_000_000,
+      percent: 0,
+      currentFile: null,
+      error: null,
+    },
+    vectorStats: null,
+  },
+];
+
+describe('EmbeddingsPanel', () => {
+  beforeEach(() => {
+    vi.restoreAllMocks();
+  });
+
+  it('renders compute runtime, model cards, enforces CC-BY-NC-4.0 ack, and starts indexing', async () => {
+    const fetchSpy = vi.spyOn(globalThis, 'fetch').mockImplementation(async (input) => {
+      const url = String(input);
+      if (url === '/api/semantic/status') {
+        return new Response(JSON.stringify(MOCK_STATUS), {
+          status: 200,
+          headers: { 'content-type': 'application/json' },
+        });
+      }
+      if (url === '/api/semantic/models') {
+        return new Response(JSON.stringify({ models: MOCK_MODELS }), {
+          status: 200,
+          headers: { 'content-type': 'application/json' },
+        });
+      }
+      if (url === '/api/semantic/models/jina-embeddings-v3/download') {
+        return new Response(JSON.stringify({ status: MOCK_STATUS }), {
+          status: 200,
+          headers: { 'content-type': 'application/json' },
+        });
+      }
+      if (url === '/api/semantic/index') {
+        return new Response(JSON.stringify({ ...MOCK_STATUS.indexing, state: 'running', tier: 'downloaded' }), {
+          status: 202,
+          headers: { 'content-type': 'application/json' },
+        });
+      }
+      return new Response('{}', { status: 200 });
+    });
+
+    const user = userEvent.setup();
+    render(<EmbeddingsPanel onNotify={vi.fn()} />);
+
+    await waitFor(() => {
+      expect(screen.getByText('Qwen3-Embedding-0.6B')).toBeInTheDocument();
+      expect(screen.getByText('Jina Embeddings v3')).toBeInTheDocument();
+    });
+
+    const downloadButtons = screen.getAllByRole('button', { name: /Download ONNX/i });
+    // Qwen3 (Apache-2.0) enabled, Jina (CC-BY-NC-4.0) disabled until checkbox checked
+    expect(downloadButtons[0]).toBeEnabled();
+    expect(downloadButtons[1]).toBeDisabled();
+
+    await user.click(screen.getByLabelText(/I acknowledge this model uses the non-commercial/i));
+    expect(downloadButtons[1]).toBeEnabled();
+    await user.click(downloadButtons[1]);
+
+    await waitFor(() => {
+      expect(fetchSpy).toHaveBeenCalledWith(
+        '/api/semantic/models/jina-embeddings-v3/download',
+        expect.objectContaining({ method: 'POST' }),
+      );
+    });
+
+    await user.click(screen.getByRole('button', { name: /Index Local Passages/i }));
+    await waitFor(() => {
+      expect(fetchSpy).toHaveBeenCalledWith(
+        '/api/semantic/index',
+        expect.objectContaining({ method: 'POST' }),
+      );
+    });
+  });
+});

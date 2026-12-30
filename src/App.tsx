@@ -16,6 +16,7 @@ import type {
   PaperSearchField,
   PaperSortOrder,
   PassageMatch,
+  SearchMode,
 } from '../server/types.ts';
 import {
   parseSearchQuery,
@@ -95,6 +96,7 @@ export function App() {
   const [hasJournal, setHasJournal] = useState(false);
   const [downloadedOnly, setDownloadedOnly] = useState(false);
   const [sort, setSort] = useState<PaperSortOrder>('newest');
+  const [searchMode, setSearchMode] = useState<SearchMode>('keyword');
   const [page, setPage] = useState(1);
   const [pageSize, setPageSize] = useState(20);
   const [viewMode, setViewMode] = useState<ViewMode>('cards');
@@ -117,6 +119,7 @@ export function App() {
   const [debouncedUnifiedQuery, setDebouncedUnifiedQuery] = useState('');
   const [unifiedDownloadedOnly, setUnifiedDownloadedOnly] = useState(false);
   const [unifiedSort, setUnifiedSort] = useState<PaperSortOrder>('newest');
+  const [unifiedSearchMode, setUnifiedSearchMode] = useState<SearchMode>('keyword');
   const [unifiedPage, setUnifiedPage] = useState(1);
   const [unifiedPageSize, setUnifiedPageSize] = useState(20);
   const [unifiedNonce, setUnifiedNonce] = useState(0);
@@ -234,6 +237,7 @@ export function App() {
         facet: unifiedFacet || undefined,
         downloadedOnly: unifiedDownloadedOnly,
         sort: unifiedSort,
+        searchMode: unifiedSearchMode,
         page: unifiedPage,
         pageSize: unifiedPageSize,
       },
@@ -256,6 +260,7 @@ export function App() {
     unifiedFacet,
     unifiedDownloadedOnly,
     unifiedSort,
+    unifiedSearchMode,
     unifiedPage,
     unifiedPageSize,
     unifiedNonce,
@@ -325,6 +330,7 @@ export function App() {
         hasJournal,
         downloadedOnly,
         sort,
+        searchMode,
         page,
         pageSize,
       },
@@ -355,6 +361,7 @@ export function App() {
     hasJournal,
     downloadedOnly,
     sort,
+    searchMode,
     page,
     pageSize,
     queryNonce,
@@ -539,6 +546,11 @@ export function App() {
                   setSort(next);
                   setPage(1);
                 }}
+                searchMode={searchMode}
+                onSearchModeChange={(next) => {
+                  setSearchMode(next);
+                  setPage(1);
+                }}
                 viewMode={viewMode}
                 onViewModeChange={setViewMode}
                 activeCategory={category}
@@ -547,6 +559,17 @@ export function App() {
                 hasAnyFilter={hasAnyFilter}
                 isIndexed={status?.mode === 'indexed'}
               />
+
+              {results?.semanticFallbackReason && (
+                <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-warning/30 bg-warning-soft px-3 py-2 text-xs text-warning">
+                  <span>
+                    Falling back to keyword search: {results.semanticFallbackReason}
+                  </span>
+                  <Button size="sm" variant="outline" onClick={() => setSection('bulk')}>
+                    Configure Embeddings
+                  </Button>
+                </div>
+              )}
 
               {error && (
                 <div
@@ -774,6 +797,30 @@ export function App() {
                       <option value="relevance">Relevance</option>
                     </select>
                   </div>
+                  <div
+                    role="group"
+                    aria-label="Library search mode"
+                    className="inline-flex items-center rounded-md border border-border bg-background-subtle p-0.5"
+                  >
+                    {(['keyword', 'hybrid', 'semantic'] as const).map((m) => (
+                      <button
+                        key={m}
+                        type="button"
+                        onClick={() => {
+                          setUnifiedSearchMode(m);
+                          setUnifiedPage(1);
+                        }}
+                        aria-pressed={unifiedSearchMode === m}
+                        className={
+                          unifiedSearchMode === m
+                            ? 'rounded bg-primary-soft px-2 py-1 text-xs font-semibold capitalize text-primary cursor-pointer'
+                            : 'rounded px-2 py-1 text-xs font-medium capitalize text-muted-foreground hover:text-foreground cursor-pointer'
+                        }
+                      >
+                        {m}
+                      </button>
+                    ))}
+                  </div>
                   <label className="inline-flex items-center gap-2 text-xs font-medium text-foreground cursor-pointer">
                     <input
                       type="checkbox"
@@ -829,6 +876,17 @@ export function App() {
                   </div>
                 )}
               </div>
+
+              {unifiedResults?.semanticFallbackReason && (
+                <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-warning/30 bg-warning-soft px-3 py-2 text-xs text-warning">
+                  <span>
+                    Falling back to keyword search: {unifiedResults.semanticFallbackReason}
+                  </span>
+                  <Button size="sm" variant="outline" onClick={() => setSection('bulk')}>
+                    Configure Embeddings
+                  </Button>
+                </div>
+              )}
 
               {unifiedError && (
                 <div

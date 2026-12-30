@@ -20,6 +20,7 @@ import {
   syncGutenbergCatalog,
 } from '@/lib/api';
 import { BulkAccessPanel } from '@/components/BulkAccessPanel';
+import { EmbeddingsPanel } from '@/components/EmbeddingsPanel';
 import { Button } from '@/components/ui/button';
 import { Card, CardContent, CardHeader, CardTitle } from '@/components/ui/card';
 import { Input } from '@/components/ui/input';
@@ -144,6 +145,7 @@ export function SourcesPanel({
         <TabsTrigger value="personal">Personal Folders</TabsTrigger>
         <TabsTrigger value="gutenberg">Project Gutenberg</TabsTrigger>
         <TabsTrigger value="arxiv-bulk">arXiv Bulk (GCS)</TabsTrigger>
+        <TabsTrigger value="embeddings">Embeddings</TabsTrigger>
       </TabsList>
 
       <TabsContent value="personal" className="space-y-4">
@@ -343,6 +345,10 @@ export function SourcesPanel({
           onClearSelection={onClearSelection}
           onNotify={onNotify}
         />
+      </TabsContent>
+
+      <TabsContent value="embeddings">
+        <EmbeddingsPanel onNotify={onNotify} />
       </TabsContent>
     </Tabs>
   );

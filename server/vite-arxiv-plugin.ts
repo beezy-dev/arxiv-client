@@ -2,15 +2,23 @@ import path from 'node:path';
 import type { IncomingMessage, ServerResponse } from 'node:http';
 import type { Plugin, PreviewServer, ViteDevServer } from 'vite';
 import type {
+  ArxivPaper,
   ItemFormat,
   PaperQuery,
   PaperSearchField,
   PaperSortOrder,
   PdfSource,
+  SearchMode,
   UnifiedLibraryQuery,
 } from './types.ts';
 import { CatalogService } from './catalog-service.ts';
 import { LibraryHub } from './catalogues/library-hub.ts';
+import type { ModelArtifactFormat } from './embeddings/model-catalog.ts';
+import {
+  LicenseAcknowledgementRequiredError,
+  UnknownModelError,
+} from './embeddings/model-downloader.ts';
+import type { IndexingTier, SemanticSettings } from './embeddings/semantic-service.ts';
 import { renderSkillMarkdown } from './agent-skill.ts';
 import { handleMcpMessage } from './mcp-server.ts';
 import {
@@ -42,6 +50,7 @@ const VALID_SORTS = new Set<PaperSortOrder>([
   'id_desc',
 ]);
 const VALID_PDF_SOURCES = new Set<PdfSource>(['auto', 'arxiv', 'gcs']);
+const VALID_SEARCH_MODES = new Set<SearchMode>(['keyword', 'semantic', 'hybrid']);
 
 function sendJson(res: ServerResponse, statusCode: number, payload: unknown): void {
   const body = JSON.stringify(payload);
@@ -54,6 +63,7 @@ function sendJson(res: ServerResponse, statusCode: number, payload: unknown): vo
 function parsePaperQuery(params: URLSearchParams): PaperQuery {
   const fieldParam = params.get('field') as PaperSearchField | null;
   const sortParam = params.get('sort') as PaperSortOrder | null;
+  const modeParam = params.get('searchMode') as SearchMode | null;
   const pageRaw = Number(params.get('page') ?? '1');
   const pageSizeRaw = Number(params.get('pageSize') ?? '20');
   const offsetRaw = params.get('offset');
@@ -81,6 +91,7 @@ function parsePaperQuery(params: URLSearchParams): PaperQuery {
       params.get('downloadedOnly') === 'true' ||
       params.get('downloadedOnly') === '1',
     sort: sortParam && VALID_SORTS.has(sortParam) ? sortParam : undefined,
+    searchMode: modeParam && VALID_SEARCH_MODES.has(modeParam) ? modeParam : 'keyword',
     page: Number.isFinite(pageRaw) && pageRaw >= 1 ? Math.floor(pageRaw) : 1,
     pageSize:
       Number.isFinite(pageSizeRaw) && pageSizeRaw >= 1
@@ -112,6 +123,7 @@ const VALID_FORMATS = new Set<ItemFormat>(['pdf', 'epub', 'txt', 'md', 'html']);
 
 function parseUnifiedQuery(params: URLSearchParams): UnifiedLibraryQuery {
   const sortParam = params.get('sort') as PaperSortOrder | null;
+  const modeParam = params.get('searchMode') as SearchMode | null;
   const pageRaw = Number(params.get('page') ?? '1');
   const pageSizeRaw = Number(params.get('pageSize') ?? '20');
   const offsetRaw = params.get('offset');
@@ -151,6 +163,7 @@ function parseUnifiedQuery(params: URLSearchParams): UnifiedLibraryQuery {
       params.get('downloadedOnly') === 'true' ||
       params.get('downloadedOnly') === '1',
     sort: sortParam && VALID_SORTS.has(sortParam) ? sortParam : undefined,
+    searchMode: modeParam && VALID_SEARCH_MODES.has(modeParam) ? modeParam : 'keyword',
     page: Number.isFinite(pageRaw) && pageRaw >= 1 ? Math.floor(pageRaw) : 1,
     pageSize:
       Number.isFinite(pageSizeRaw) && pageSizeRaw >= 1
@@ -399,6 +412,87 @@ function createApiMiddleware(
         return;
       }
 
+      if (req.method === 'GET' && pathname === '/api/semantic/status') {
+        sendJson(res, 200, hub.semantic.getStatus());
+        return;
+      }
+
+      if (req.method === 'GET' && pathname === '/api/semantic/models') {
+        sendJson(res, 200, { models: hub.semantic.listModels() });
+        return;
+      }
+
+      if (
+        req.method === 'POST' &&
+        pathname.startsWith('/api/semantic/models/') &&
+        pathname.endsWith('/download')
+      ) {
+        const slug = decodeURIComponent(
+          pathname.slice('/api/semantic/models/'.length, -'/download'.length),
+        );
+        let body: { format?: ModelArtifactFormat; acceptNonCommercialLicense?: boolean } = {};
+        try {
+          body = (await readJsonBody(req)) as typeof body;
+        } catch {
+          body = {};
+        }
+        const manifest = await hub.semantic.downloadModel(slug, {
+          format: body.format,
+          acceptNonCommercialLicense: Boolean(body.acceptNonCommercialLicense),
+        });
+        sendJson(res, 200, { manifest, status: hub.semantic.getStatus() });
+        return;
+      }
+
+      if (req.method === 'POST' && pathname === '/api/semantic/settings') {
+        let body: Partial<SemanticSettings>;
+        try {
+          body = (await readJsonBody(req)) as Partial<SemanticSettings>;
+        } catch {
+          sendJson(res, 400, { error: 'Invalid JSON request body.' });
+          return;
+        }
+        const settings = hub.semantic.updateSettings(body);
+        sendJson(res, 200, { settings, status: hub.semantic.getStatus() });
+        return;
+      }
+
+      if (req.method === 'POST' && pathname === '/api/semantic/index') {
+        let body: {
+          tier?: IndexingTier;
+          catalogue?: string;
+          facet?: string;
+          months?: number;
+          maxItems?: number;
+        } = {};
+        try {
+          body = (await readJsonBody(req)) as typeof body;
+        } catch {
+          body = {};
+        }
+        const tier: IndexingTier =
+          body.tier === 'slice' || body.tier === 'archive' ? body.tier : 'downloaded';
+        const job = hub.semantic.startIndexing({
+          tier,
+          catalogue: body.catalogue,
+          facet: body.facet,
+          months: body.months,
+          maxItems: body.maxItems,
+        });
+        sendJson(res, 202, job);
+        return;
+      }
+
+      if (req.method === 'POST' && pathname === '/api/semantic/index/pause') {
+        sendJson(res, 200, hub.semantic.pauseIndexing());
+        return;
+      }
+
+      if (req.method === 'POST' && pathname === '/api/semantic/index/cancel') {
+        sendJson(res, 200, hub.semantic.cancelIndexing());
+        return;
+      }
+
       if (req.method === 'GET' && pathname === '/api/status') {
         sendJson(res, 200, service.getStatus());
         return;
@@ -465,6 +559,52 @@ function createApiMiddleware(
 
       if (req.method === 'GET' && pathname === '/api/papers') {
         const query = parsePaperQuery(url.searchParams);
+        if (query.searchMode && query.searchMode !== 'keyword' && query.q?.trim()) {
+          const unified = await hub.queryItems({
+            q: query.q,
+            sources: ['arxiv'],
+            facet: query.category,
+            author: query.author,
+            title: query.title,
+            yearMonth: query.yearMonth,
+            publishedAfter: query.publishedAfter,
+            publishedBefore: query.publishedBefore,
+            hasDoi: query.hasDoi,
+            noDoi: query.noDoi,
+            hasJournal: query.hasJournal,
+            noJournal: query.noJournal,
+            downloadedOnly: query.downloadedOnly,
+            sort: query.sort,
+            searchMode: query.searchMode,
+            page: query.page,
+            pageSize: query.pageSize,
+            offset: query.offset,
+          });
+          const papers = unified.items
+            .map((it) => it.metadata?.paper as ArxivPaper | undefined)
+            .filter((p): p is ArxivPaper => Boolean(p));
+          const matchedById: Record<string, NonNullable<typeof unified.matchedPassages>[string]> = {};
+          if (unified.matchedPassages) {
+            for (const [key, val] of Object.entries(unified.matchedPassages)) {
+              matchedById[key.startsWith('arxiv:') ? key.slice('arxiv:'.length) : key] = val;
+            }
+          }
+          sendJson(res, 200, {
+            items: papers,
+            page: unified.page,
+            pageSize: unified.pageSize,
+            total: unified.total,
+            hasMore: unified.hasMore,
+            mode: service.getStatus().mode,
+            partial: false,
+            queryTimeMs: unified.queryTimeMs,
+            matchedPassages:
+              Object.keys(matchedById).length > 0 ? matchedById : undefined,
+            searchModeUsed: unified.searchModeUsed,
+            semanticFallbackReason: unified.semanticFallbackReason,
+          });
+          return;
+        }
         const result = await service.queryPapers(query);
         sendJson(res, 200, result);
         return;
@@ -544,6 +684,14 @@ function createApiMiddleware(
     } catch (error) {
       if (error instanceof InvalidArxivIdError) {
         sendJson(res, 400, { error: error.message });
+        return;
+      }
+      if (error instanceof LicenseAcknowledgementRequiredError) {
+        sendJson(res, 400, { error: error.message, code: 'LICENSE_ACK_REQUIRED' });
+        return;
+      }
+      if (error instanceof UnknownModelError) {
+        sendJson(res, 404, { error: error.message });
         return;
       }
       const message = error instanceof Error ? error.message : String(error);

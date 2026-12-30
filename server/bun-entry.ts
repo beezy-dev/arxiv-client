@@ -305,7 +305,7 @@ const shutdown = async () => {
       // ignore cleanup error
     }
   }
-  hub.dispose();
+  await hub.disposeAsync();
   await service.dispose();
   process.exit(0);
 };
