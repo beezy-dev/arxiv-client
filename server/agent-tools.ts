@@ -430,6 +430,7 @@ export const AGENT_TOOLS: AgentToolDefinition[] = [
         { localPdfDir: ctx.localPdfDir, source, version },
         ctx.fetchImpl,
       );
+      ctx.service.enqueuePdfIndex(status.id, status.version, 'arxiv');
       return {
         text: `Stored ${status.id} (${status.version}) locally at ${status.relativePath} (${status.sizeBytes ?? 0} bytes, source: ${status.source ?? 'local'}).`,
         structuredContent: { ...status },
@@ -523,6 +524,87 @@ export const AGENT_TOOLS: AgentToolDefinition[] = [
     },
   },
   {
+    name: 'search_passages',
+    cliAlias: 'passages',
+    positionalArg: 'query',
+    description:
+      'Search extracted full-text passages inside locally indexed PDFs and return exact page numbers and snippets.',
+    inputSchema: {
+      type: 'object',
+      additionalProperties: false,
+      required: ['query'],
+      properties: {
+        query: {
+          type: 'string',
+          description: 'Keyword or phrase query to match inside indexed PDF body text.',
+        },
+        catalogue: {
+          type: 'string',
+          default: 'arxiv',
+          description: 'Optional catalogue filter (default: arxiv).',
+        },
+        paper_id: {
+          type: 'string',
+          description: 'Optional arXiv/item ID to search within a single document.',
+        },
+        limit: {
+          type: 'integer',
+          minimum: 1,
+          maximum: 50,
+          default: 10,
+          description: 'Maximum number of passage matches to return.',
+        },
+        offset: {
+          type: 'integer',
+          minimum: 0,
+          default: 0,
+          description: 'Zero-based offset for pagination.',
+        },
+      },
+    },
+    examples: [
+      { description: 'Search indexed PDF body text', args: { query: 'resummation', limit: 5 } },
+      {
+        description: 'Search inside one downloaded paper',
+        args: { query: 'diphoton', paper_id: '0704.0001' },
+      },
+    ],
+    async execute(args, ctx) {
+      const limit = (args.limit as number | undefined) ?? 10;
+      const offset = (args.offset as number | undefined) ?? 0;
+      const res = ctx.service.searchPassages({
+        q: String(args.query),
+        catalogueId: (args.catalogue as string | undefined) || undefined,
+        itemId: (args.paper_id as string | undefined) || undefined,
+        limit,
+        offset,
+      });
+      const nextOffset = res.hasMore ? offset + res.items.length : null;
+      const lines = res.items.map(
+        (m, idx) =>
+          `${offset + idx + 1}. ${m.canonicalId} (${m.version}, Page ${m.pageNum}) — ${m.snippet}`,
+      );
+      if (lines.length === 0) {
+        lines.push('No matching indexed passages found.');
+      } else if (nextOffset !== null) {
+        lines.push(`\nMore passages available. Next page: --offset ${nextOffset}`);
+      }
+      return {
+        text: lines.join('\n'),
+        structuredContent: {
+          items: res.items,
+          total: res.total,
+          count: res.items.length,
+          offset,
+          limit,
+          hasMore: res.hasMore,
+          nextOffset,
+          queryTimeMs: res.queryTimeMs,
+        },
+      };
+    },
+  },
+  {
     name: 'list_categories',
     cliAlias: 'categories',
     description:
@@ -566,12 +648,14 @@ export const AGENT_TOOLS: AgentToolDefinition[] = [
     examples: [{ description: 'Check index and PDF cache status', args: {} }],
     async execute(_args, ctx) {
       const status = ctx.service.getStatus();
+      const passages = ctx.service.getPassageStatus();
       const downloadedCount = listDownloadedArxivIds(ctx.localPdfDir).size;
       const text = [
         `Mode: ${status.mode} (${status.progressPercent}%)`,
         `Indexed: ${status.indexedCount.toLocaleString('en-US')}`,
         `Snapshot: ${status.filePath} (${status.fileSizeBytes} bytes)`,
         `Local PDFs: ${downloadedCount}`,
+        `Indexed PDFs: ${passages.indexedFiles} (${passages.totalChunks} chunks)`,
         `PDF Dir: ${ctx.localPdfDir}`,
       ].join('\n');
       return {
@@ -580,6 +664,7 @@ export const AGENT_TOOLS: AgentToolDefinition[] = [
           ...status,
           downloaded_count: downloadedCount,
           local_pdf_dir: ctx.localPdfDir,
+          passages,
         },
       };
     },

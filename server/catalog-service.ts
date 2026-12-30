@@ -5,13 +5,28 @@ import { fileURLToPath } from 'node:url';
 import type {
   ArxivPaper,
   CatalogMode,
+  CatalogueId,
   CategoryCount,
+  DocumentMarkdownResponse,
   IndexStatus,
   PaginatedPapersResponse,
   PaperQuery,
+  PassageIndexStatus,
+  PassageSearchResponse,
 } from './types.ts';
-import { findPaperByIdInJsonl, scanJsonlPapers } from './jsonl-scanner.ts';
-import { listDownloadedArxivIds } from './pdf-proxy.ts';
+import { getLatestVersion } from './gcs-utils.ts';
+import {
+  findPaperByIdInJsonl,
+  matchesPaperQuery,
+  scanJsonlPapers,
+} from './jsonl-scanner.ts';
+import { PassageStore, type SearchPassagesOptions } from './passage-store.ts';
+import { PdfIndexer, type IndexPdfOptions } from './pdf-indexer.ts';
+import {
+  getLocalPdfStatus,
+  listDownloadedArxivIds,
+  listDownloadedPdfFiles,
+} from './pdf-proxy.ts';
 import { mergeParsedQualifiers } from './query-parser.ts';
 import {
   buildSqliteIndex,
@@ -51,6 +66,9 @@ export class CatalogService {
   readonly cacheDir: string;
   readonly localPdfDir: string;
   readonly dbPath: string;
+  readonly passagesDbPath: string;
+  readonly passageStore: PassageStore;
+  readonly pdfIndexer: PdfIndexer;
   private readonly autoIndex: boolean;
   private readonly useWorker: boolean;
   private readonly workerScriptPath: string;
@@ -76,6 +94,12 @@ export class CatalogService {
       this.cacheDir,
       options.dbFileName ?? 'arxiv-index.sqlite',
     );
+    this.passagesDbPath = path.join(this.cacheDir, 'arxiv-passages.sqlite');
+    this.passageStore = new PassageStore(this.passagesDbPath);
+    this.pdfIndexer = new PdfIndexer({
+      passageStore: this.passageStore,
+      localPdfDir: this.localPdfDir,
+    });
     this.autoIndex = options.autoIndex ?? true;
 
     const currentDir = path.dirname(fileURLToPath(import.meta.url));
@@ -108,6 +132,11 @@ export class CatalogService {
 
     if (this.autoIndex) {
       this.startIndexing();
+      setTimeout(() => {
+        if (!this.disposed) {
+          this.pdfIndexer.scanLocalPdfDir();
+        }
+      }, 0);
     }
   }
 
@@ -281,12 +310,135 @@ export class CatalogService {
           ...(merged.excludeDownloaded ? { excludeIds: downloadedList } : {}),
         }
       : merged;
-    if (this.reader) {
-      return this.reader.queryPapers(effectiveQuery);
+    let res = this.reader
+      ? await this.reader.queryPapers(effectiveQuery)
+      : await scanJsonlPapers(this.metadataPath, effectiveQuery, {
+          mode: this.mode === 'indexing' ? 'indexing' : 'streaming',
+        });
+
+    const rawQ = effectiveQuery.q?.trim();
+    if (rawQ) {
+      if (effectiveQuery.downloadedOnly) {
+        const passageHits = this.passageStore.searchPassages({
+          q: rawQ,
+          catalogueId: 'arxiv',
+          limit: 200,
+        });
+        const matchedIds = Array.from(
+          new Set(passageHits.items.map((p) => p.itemId)),
+        );
+        const existingIds = new Set(res.items.map((p) => p.id));
+        const missingIds = matchedIds.filter((id) => !existingIds.has(id));
+        if (missingIds.length > 0) {
+          const extras: ArxivPaper[] = [];
+          const filterWithoutQ: PaperQuery = { ...effectiveQuery, q: undefined };
+          for (const id of missingIds) {
+            const paper = await this.getPaperById(id);
+            if (paper && matchesPaperQuery(paper, filterWithoutQ)) {
+              extras.push(paper);
+            }
+          }
+          if (extras.length > 0) {
+            const offset =
+              typeof effectiveQuery.offset === 'number' && effectiveQuery.offset >= 0
+                ? Math.floor(effectiveQuery.offset)
+                : (res.page - 1) * res.pageSize;
+            const total = (res.total ?? res.items.length) + extras.length;
+            const mergedItems =
+              offset === 0 ? [...res.items, ...extras].slice(0, res.pageSize) : res.items;
+            res = {
+              ...res,
+              items: mergedItems,
+              total,
+              hasMore: offset + mergedItems.length < total,
+            };
+          }
+        }
+      }
+
+      if (res.items.length > 0) {
+        const matchedPassages = this.passageStore.getPassagesForItems(
+          'arxiv',
+          res.items.map((p) => p.id),
+          rawQ,
+          2,
+        );
+        if (Object.keys(matchedPassages).length > 0) {
+          res = { ...res, matchedPassages };
+        }
+      }
     }
-    return scanJsonlPapers(this.metadataPath, effectiveQuery, {
-      mode: this.mode === 'indexing' ? 'indexing' : 'streaming',
-    });
+
+    return res;
+  }
+
+  searchPassages(options: SearchPassagesOptions): PassageSearchResponse {
+    return this.passageStore.searchPassages(options);
+  }
+
+  async resolveLocalVersion(id: string, requestedVersion?: string): Promise<string> {
+    if (requestedVersion) return requestedVersion;
+    const paper = await this.getPaperById(id);
+    if (paper) {
+      const latest = getLatestVersion(paper);
+      if (getLocalPdfStatus(id, this.localPdfDir, latest).downloaded) {
+        return latest;
+      }
+      if (Array.isArray(paper.versions)) {
+        for (let i = paper.versions.length - 1; i >= 0; i -= 1) {
+          const v = paper.versions[i]?.version;
+          if (v && getLocalPdfStatus(id, this.localPdfDir, v).downloaded) {
+            return v;
+          }
+        }
+      }
+      return latest;
+    }
+    const localMatch = listDownloadedPdfFiles(this.localPdfDir).find(
+      (f) => f.id === id,
+    );
+    return localMatch?.version ?? 'v1';
+  }
+
+  async getDocumentMarkdown(
+    id: string,
+    version?: string,
+    catalogueId: CatalogueId = 'arxiv',
+  ): Promise<DocumentMarkdownResponse | null> {
+    const resolvedVersion = await this.resolveLocalVersion(id, version);
+    const existing = this.passageStore.getDocumentMarkdown(
+      catalogueId,
+      id,
+      resolvedVersion,
+    );
+    if (existing) {
+      return existing;
+    }
+    if (!getLocalPdfStatus(id, this.localPdfDir, resolvedVersion).downloaded) {
+      return null;
+    }
+    await this.pdfIndexer.indexPdf(id, resolvedVersion, { catalogueId });
+    return this.passageStore.getDocumentMarkdown(catalogueId, id, resolvedVersion);
+  }
+
+  indexLocalPdf(id: string, version?: string, options?: IndexPdfOptions) {
+    return this.pdfIndexer.indexPdf(id, version ?? 'v1', options);
+  }
+
+  enqueuePdfIndex(id: string, version?: string, catalogueId: CatalogueId = 'arxiv'): void {
+    this.pdfIndexer.enqueuePdf(id, version ?? 'v1', catalogueId, false);
+  }
+
+  scanAndIndexLocalPdfs(): number {
+    return this.pdfIndexer.scanLocalPdfDir();
+  }
+
+  waitForPassageIndexer(): Promise<void> {
+    return this.pdfIndexer.waitForIdle();
+  }
+
+  getPassageStatus(): PassageIndexStatus {
+    return this.pdfIndexer.getStatus();
   }
 
   async getPaperById(id: string): Promise<ArxivPaper | null> {
@@ -317,5 +469,7 @@ export class CatalogService {
     }
     this.reader?.close();
     this.reader = null;
+    await this.pdfIndexer.dispose();
+    this.passageStore.close();
   }
 }

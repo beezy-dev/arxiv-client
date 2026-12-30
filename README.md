@@ -10,16 +10,17 @@ Built with **Vite**, **React 19**, **TypeScript**, **Tailwind CSS v4**, **shadcn
 
 - **Instant startup on a 5.5 GB NDJSON snapshot**: Serves the **latest published articles** immediately via backward byte-offset streaming while a background worker builds a full-text SQLite FTS5 index.
 - **Full-text search & faceted filtering**: Search across all fields or specifically by Title, Authors, Abstract, or arXiv ID (both modern `0704.0001` / `2612.41457` and legacy `gr-qc/9801108` / `supr-con/9609002` formats). Supports inline qualifiers with removable filter chips (`cat:cs.LG,cs.AI`, `-cat:hep-ph`, `author:"Last"`, `title:keyword`, `id:0704.0001`, `month:2026-12`, `after:2025-01`, `before:30d`, `is:downloaded`, `is:doi`, `is:journal`, `-is:...`, and `sort:oldest|newest|relevance`). Filter by category, publication month (`YYYY-MM` or `YYMM`), DOI presence, journal publication, and locally downloaded PDFs.
-- **Cards & responsive Table views**: Displays rendered LaTeX math (KaTeX) in titles and abstracts, publication dates (with update date when different), version counts, and direct links to `https://arxiv.org/abs/{id}`, `https://arxiv.org/pdf/{id}`, and DOI resolvers.
-- **Article detail modal & embedded PDF reader**:
+- **Cards & responsive Table views**: Displays rendered LaTeX math (KaTeX) in titles and abstracts, publication dates (with update date when different), version counts, clickable matched PDF passage excerpts (`Page N`), a compact burger action menu per table row, and direct links to `https://arxiv.org/abs/{id}`, `https://arxiv.org/pdf/{id}`, and DOI resolvers.
+- **Categories sidebar with full-name focus**: Displays human-readable category names as the primary label with the arXiv code shown subtly below.
+- **Article detail modal & embedded PDF / Markdown reader**:
   - **Split**, **Metadata**, and **PDF** layout modes inside a native `<dialog>` modal.
-  - Inspecting a paper **never automatically downloads** its PDF. When a PDF is not stored locally, the reader shows a **Download** button; once downloaded, it is saved to local disk and served offline from local storage on subsequent visits.
-  - Switch between the **PDF.js** canvas reader (page nav, zoom, fit-to-width, version selector) and the browser's **Native** `<iframe>` PDF viewer.
+  - Inspecting a paper **never automatically downloads** its PDF. When a PDF is not stored locally, the reader shows a **Download** button; once downloaded, it is saved to local disk, indexed into FastCDC passages (`arxiv-passages.sqlite` using canonical `(catalogue_id, item_id)` keys), and served offline.
+  - Switch between **PDF** (PDF.js canvas with phrase highlight overlays or browser **Native** `<iframe>` with `#page=N`), **Markdown** (extracted text rendered with KaTeX), and **Side-by-Side** (PDF ↔ synced page Markdown) views.
 - **Google Cloud Storage (`gs://arxiv-dataset`) bulk access**:
   - Select papers in the catalogue to generate a deduplicated `gsutil -m cp -I` download script (`download-arxiv.sh`) or URI list (`arxiv-gcs-uris.txt`).
   - Ready-to-copy `gsutil` presets (list archives, download March 2020 `2003/` PDFs, download full archive) and an interactive command builder with live **JSON API** and **XML API** URLs.
   - Live **GCS Bucket Explorer** querying `https://storage.googleapis.com/storage/v1/b/arxiv-dataset/o` with folder breadcrumbs, pagination, direct HTTPS downloads, and `gsutil cp` copy buttons.
-- **Agent-native CLI, MCP & SKILL surface**: Shared 6-tool registry (`search_papers`, `get_paper`, `download_paper_pdf`, `read_paper_page`, `list_categories`, `catalog_status`) exposed identically via standalone CLI subcommands, stdio MCP, HTTP `POST /mcp`, private `0600` Unix socket (`<cache-dir>/arxiv.sock`), and generated `SKILL.md` (`GET /api/skill`).
+- **Agent-native CLI, MCP & SKILL surface**: Shared 7-tool registry (`search_papers`, `get_paper`, `download_paper_pdf`, `read_paper_page`, `search_passages`, `list_categories`, `catalog_status`) exposed identically via standalone CLI subcommands, stdio MCP, HTTP `POST /mcp`, private `0600` Unix socket (`<cache-dir>/arxiv.sock`), and generated `SKILL.md` (`GET /api/skill`).
 - **Accessible Light / Dark / System theming**: Follows OS preference via `<meta name="color-scheme" content="light dark">` with FOUC-free persistence in `localStorage`.
 
 ---
@@ -97,8 +98,12 @@ Served by `server/vite-arxiv-plugin.ts` during both `npm run dev` and `npm run p
 | `GET /api/pdf-status/<id>?version=vN` | Read-only check whether a PDF version exists in local storage. |
 | `POST /api/pdf-download/<id>?source=auto\|arxiv\|gcs&version=vN` | Explicitly downloads a PDF and stores it locally. |
 | `GET /api/pdf/<id>?version=vN` | Streams a **locally stored** PDF inline (`404` if not downloaded). |
+| `GET /api/passages?q=...&catalogue=arxiv&paperId=<id>&limit=20&offset=0` | Full-text search across FastCDC-indexed passages inside downloaded PDFs (canonical `(catalogue_id, item_id)` schema). |
+| `GET /api/passages/status` | Reports indexed file count, chunk/occurrence counts, low-text pages, and active queue. |
+| `POST /api/passages/scan` | Scans `ARXIV_PDF_DIR` and enqueues unindexed local PDFs asynchronously (`202`). |
+| `GET /api/passages/markdown/<id>?version=vN&catalogue=arxiv` | Returns extracted per-page Markdown and full Markdown for a locally downloaded PDF (indexes on demand if missing; `404` if not downloaded). |
 | `POST /api/index/rebuild` | Terminates any running worker and rebuilds the SQLite FTS5 index. |
-| `POST /mcp` | JSON-RPC 2.0 MCP endpoint exposing all 6 agent tools (`202` for notifications). |
+| `POST /mcp` | JSON-RPC 2.0 MCP endpoint exposing all 7 agent tools (`202` for notifications). |
 | `GET /api/skill` | Returns generated `SKILL.md` documentation for AI agents. |
 
 ---
@@ -129,8 +134,11 @@ arxiv-client/
 │   ├── index-worker.mjs               # Background worker thread for indexing
 │   ├── catalog-service.ts             # Coordinates streaming mode, worker & indexed reader
 │   ├── pdf-proxy.ts                   # ID validation, local PDF store & on-demand fetcher
-│   ├── pdf-reader-server.ts           # Lazy PDF.js page-text extractor for local PDFs
-│   ├── agent-tools.ts                 # Unified 6-tool registry & JSON-schema validator
+│   ├── pdf-reader-server.ts           # Lazy PDF.js single-page & full-doc extractor
+│   ├── chunker.ts                     # FastCDC content-defined chunker & Markdown formatter
+│   ├── passage-store.ts               # Canonical (catalogue_id, item_id) SQLite FTS5 store
+│   ├── pdf-indexer.ts                 # Cooperative async PDF passage indexing queue
+│   ├── agent-tools.ts                 # Unified 7-tool registry & JSON-schema validator
 │   ├── agent-skill.ts                 # Dynamic SKILL.md renderer
 │   ├── mcp-server.ts                  # JSON-RPC 2.0 MCP handler & stdio transport
 │   ├── cli-client.ts                  # Schema-driven CLI parser, help & HTTP/Unix MCP client

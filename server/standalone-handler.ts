@@ -355,6 +355,52 @@ export function createStandaloneFetchHandler(
           return jsonResponse({ categories: service.getCategories(limit) }, 200);
         }
 
+        if (method === 'GET' && pathname === '/api/passages/status') {
+          return jsonResponse(service.getPassageStatus(), 200);
+        }
+
+        if (method === 'POST' && pathname === '/api/passages/scan') {
+          service.scanAndIndexLocalPdfs();
+          return jsonResponse(service.getPassageStatus(), 202);
+        }
+
+        if (method === 'GET' && pathname.startsWith('/api/passages/markdown/')) {
+          const id = decodeURIComponent(
+            pathname.slice('/api/passages/markdown/'.length),
+          );
+          const version = url.searchParams.get('version') ?? undefined;
+          const catalogue = url.searchParams.get('catalogue') ?? 'arxiv';
+          const doc = await service.getDocumentMarkdown(id, version, catalogue);
+          if (!doc) {
+            return jsonResponse(
+              { error: `PDF not downloaded locally for ${id}` },
+              404,
+            );
+          }
+          return jsonResponse(doc, 200);
+        }
+
+        if (method === 'GET' && pathname === '/api/passages') {
+          const q = url.searchParams.get('q') ?? '';
+          const catalogueId = url.searchParams.get('catalogue') ?? undefined;
+          const itemId =
+            url.searchParams.get('itemId') ??
+            url.searchParams.get('paperId') ??
+            undefined;
+          const limitRaw = Number(url.searchParams.get('limit') ?? '20');
+          const offsetRaw = Number(url.searchParams.get('offset') ?? '0');
+          const limit = Number.isFinite(limitRaw)
+            ? Math.min(100, Math.max(1, Math.floor(limitRaw)))
+            : 20;
+          const offset = Number.isFinite(offsetRaw)
+            ? Math.max(0, Math.floor(offsetRaw))
+            : 0;
+          return jsonResponse(
+            service.searchPassages({ q, catalogueId, itemId, limit, offset }),
+            200,
+          );
+        }
+
         if (method === 'GET' && pathname === '/api/papers') {
           const query = parsePaperQuery(url.searchParams);
           const result = await service.queryPapers(query);
@@ -393,6 +439,7 @@ export function createStandaloneFetchHandler(
             source,
             version,
           });
+          service.enqueuePdfIndex(status.id, status.version, 'arxiv');
           return jsonResponse(status, 200);
         }
 

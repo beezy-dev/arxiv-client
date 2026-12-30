@@ -1,3 +1,5 @@
+import { createHash } from 'node:crypto';
+import { formatPageTextAsMarkdown, normalizePageText } from './chunker.ts';
 import { getLocalPdfStatus, readLocalPdfBuffer } from './pdf-proxy.ts';
 
 export class PdfNotDownloadedError extends Error {
@@ -53,13 +55,35 @@ function ensureMinimalPdfJsGlobals(): void {
   }
 }
 
-let cachedGetDocument:
-  | typeof import('pdfjs-dist/legacy/build/pdf.mjs').getDocument
-  | null = null;
+export interface ExtractedPdfPage {
+  pageNum: number;
+  text: string;
+  markdown: string;
+  charCount: number;
+  hasImages: boolean;
+}
 
-async function loadPdfJsGetDocument() {
-  if (cachedGetDocument) {
-    return cachedGetDocument;
+export interface ExtractAllPdfPagesResult {
+  id: string;
+  version: string;
+  fileHash: string;
+  pageCount: number;
+  pages: ExtractedPdfPage[];
+}
+
+export interface ExtractAllPdfPagesOptions {
+  id: string;
+  localPdfDir: string;
+  version?: string;
+  shouldAbort?: () => boolean;
+  yieldBetweenPages?: boolean;
+}
+
+let cachedPdfJs: typeof import('pdfjs-dist/legacy/build/pdf.mjs') | null = null;
+
+async function loadPdfJsModule() {
+  if (cachedPdfJs) {
+    return cachedPdfJs;
   }
   ensureMinimalPdfJsGlobals();
   const [pdfjs, pdfjsWorker] = await Promise.all([
@@ -70,8 +94,13 @@ async function loadPdfJsGetDocument() {
   if (!g.pdfjsWorker) {
     g.pdfjsWorker = pdfjsWorker;
   }
-  cachedGetDocument = pdfjs.getDocument;
-  return cachedGetDocument;
+  cachedPdfJs = pdfjs;
+  return cachedPdfJs;
+}
+
+async function loadPdfJsGetDocument() {
+  const pdfjs = await loadPdfJsModule();
+  return pdfjs.getDocument;
 }
 
 function joinTextItems(items: ReadonlyArray<unknown>): string {
@@ -146,6 +175,91 @@ export async function extractLocalPdfPageText(
       totalChars: fullText.length,
       truncated,
       nextOffset: truncated ? nextEnd : null,
+    };
+  } finally {
+    await doc.destroy();
+  }
+}
+
+export async function extractAllLocalPdfPages(
+  options: ExtractAllPdfPagesOptions,
+): Promise<ExtractAllPdfPagesResult> {
+  const status = getLocalPdfStatus(options.id, options.localPdfDir, options.version);
+  if (!status.downloaded) {
+    throw new PdfNotDownloadedError(options.id, options.version);
+  }
+
+  const pdf = await readLocalPdfBuffer(
+    options.id,
+    options.localPdfDir,
+    status.version,
+  );
+  if (!pdf) {
+    throw new PdfNotDownloadedError(options.id, status.version);
+  }
+
+  const fileHash = createHash('sha256').update(pdf.buffer).digest('hex');
+  const pdfjs = await loadPdfJsModule();
+  const opsTable = (pdfjs as { OPS?: Record<string, number> }).OPS ?? {};
+  const imageOpCodes = new Set<number>(
+    [
+      opsTable.paintImageXObject,
+      opsTable.paintImageXObjectRepeat,
+      opsTable.paintInlineImageXObject,
+      opsTable.paintInlineImageXObjectGroup,
+      opsTable.paintImageMaskXObject,
+    ].filter((code): code is number => typeof code === 'number'),
+  );
+
+  const loadingTask = pdfjs.getDocument({
+    data: new Uint8Array(pdf.buffer),
+    useSystemFonts: true,
+    disableFontFace: true,
+    verbosity: 0,
+  });
+
+  const doc = await loadingTask.promise;
+  try {
+    const pageCount = doc.numPages;
+    const pages: ExtractedPdfPage[] = [];
+    const yieldBetween = options.yieldBetweenPages !== false;
+
+    for (let pageNum = 1; pageNum <= pageCount; pageNum += 1) {
+      if (options.shouldAbort?.()) {
+        throw new Error('PDF_INDEXING_ABORTED');
+      }
+
+      const pdfPage = await doc.getPage(pageNum);
+      const textContent = await pdfPage.getTextContent();
+      const text = normalizePageText(joinTextItems(textContent.items));
+      const markdown = formatPageTextAsMarkdown(text);
+      const charCount = text.replace(/\s+/g, '').length;
+
+      let hasImages = false;
+      if (imageOpCodes.size > 0 && typeof pdfPage.getOperatorList === 'function') {
+        try {
+          const opList = await pdfPage.getOperatorList();
+          if (Array.isArray(opList?.fnArray)) {
+            hasImages = opList.fnArray.some((fn: number) => imageOpCodes.has(fn));
+          }
+        } catch {
+          hasImages = false;
+        }
+      }
+
+      pages.push({ pageNum, text, markdown, charCount, hasImages });
+
+      if (yieldBetween && pageNum < pageCount) {
+        await new Promise<void>((resolve) => setTimeout(resolve, 0));
+      }
+    }
+
+    return {
+      id: status.id,
+      version: status.version,
+      fileHash,
+      pageCount,
+      pages,
     };
   } finally {
     await doc.destroy();

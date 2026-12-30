@@ -1,10 +1,13 @@
 import type {
   ArxivPaper,
   CategoryCount,
+  DocumentMarkdownResponse,
   IndexStatus,
   LocalPdfStatus,
   PaginatedPapersResponse,
   PaperQuery,
+  PassageIndexStatus,
+  PassageSearchResponse,
   PdfSource,
 } from '../../server/types.ts';
 import { encodeArxivIdForPath, gcsJsonApiUrl } from './arxiv.ts';
@@ -100,6 +103,59 @@ export async function downloadPaperPdf(
     throw new Error(body?.error ?? `Failed to download PDF (${res.status})`);
   }
   return (await res.json()) as LocalPdfStatus;
+}
+
+export async function fetchPassages(
+  params: {
+    q: string;
+    catalogue?: string;
+    paperId?: string;
+    limit?: number;
+    offset?: number;
+  },
+  signal?: AbortSignal,
+): Promise<PassageSearchResponse> {
+  const qs = new URLSearchParams({ q: params.q });
+  if (params.catalogue) qs.set('catalogue', params.catalogue);
+  if (params.paperId) qs.set('paperId', params.paperId);
+  if (params.limit !== undefined) qs.set('limit', String(params.limit));
+  if (params.offset !== undefined) qs.set('offset', String(params.offset));
+  const res = await fetch(`/api/passages?${qs.toString()}`, { signal });
+  if (!res.ok) {
+    const body = (await res.json().catch(() => null)) as { error?: string } | null;
+    throw new Error(body?.error ?? `Failed to search passages (${res.status})`);
+  }
+  return (await res.json()) as PassageSearchResponse;
+}
+
+export async function fetchPassageStatus(
+  signal?: AbortSignal,
+): Promise<PassageIndexStatus> {
+  const res = await fetch('/api/passages/status', { signal });
+  if (!res.ok) {
+    throw new Error(`Failed to fetch passage status (${res.status})`);
+  }
+  return (await res.json()) as PassageIndexStatus;
+}
+
+export async function fetchDocumentMarkdown(
+  id: string,
+  options?: { version?: string; catalogue?: string },
+  signal?: AbortSignal,
+): Promise<DocumentMarkdownResponse> {
+  const qs = new URLSearchParams();
+  if (options?.version) qs.set('version', options.version);
+  if (options?.catalogue) qs.set('catalogue', options.catalogue);
+  const queryStr = qs.toString();
+  const res = await fetch(
+    `/api/passages/markdown/${encodeArxivIdForPath(id)}${queryStr ? `?${queryStr}` : ''}`,
+    { signal },
+  );
+  if (!res.ok) {
+    const body = (await res.json().catch(() => null)) as { error?: string } | null;
+    throw new Error(body?.error ?? `Failed to load Markdown (${res.status})`);
+  }
+  return (await res.json()) as DocumentMarkdownResponse;
 }
 
 export async function triggerIndexRebuild(): Promise<IndexStatus> {

@@ -2,6 +2,25 @@ import type { ArxivPaper, CategoryCount, PaginatedPapersResponse, PaperQuery } f
 
 export const SCHEMA_VERSION: string;
 
+export interface SqliteStatementLike {
+  run: (...params: unknown[]) => { changes?: number; lastInsertRowid?: number | bigint };
+  get: (...params: unknown[]) => unknown;
+  all: (...params: unknown[]) => unknown[];
+}
+
+export interface SqliteDatabaseLike {
+  exec: (sql: string) => void;
+  prepare: (sql: string) => SqliteStatementLike;
+  close: () => void;
+}
+
+export function openSqliteDatabase(
+  dbPath: string,
+  options?: { readOnly?: boolean },
+): SqliteDatabaseLike;
+
+export function initPassageSchema(db: SqliteDatabaseLike): void;
+
 export function sanitizeFtsQuery(raw: string, field?: string): string;
 export function extractPublishedAt(paper: ArxivPaper): string;
 export function extractYearMonth(paper: ArxivPaper): { yearMonth: string; yymm: string };

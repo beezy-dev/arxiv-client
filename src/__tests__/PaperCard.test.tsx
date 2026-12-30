@@ -62,4 +62,41 @@ describe('PaperCard', () => {
     await user.click(screen.getByRole('button', { name: /Open embedded PDF reader for 0704.0001/i }));
     expect(onInspect).toHaveBeenCalledWith(PAPER, 'pdf');
   });
+
+  it('renders clickable matched PDF passages and fires onInspectPassage', async () => {
+    const user = userEvent.setup();
+    const onInspectPassage = vi.fn();
+    const passage = {
+      catalogueId: 'arxiv',
+      itemId: PAPER.id,
+      canonicalId: `arxiv:${PAPER.id}`,
+      paperId: PAPER.id,
+      version: 'v2',
+      pageNum: 7,
+      ordinal: 1,
+      charStart: 0,
+      charEnd: 40,
+      snippet: 'We analyze threshold resummation effects here.',
+      text: 'We analyze threshold resummation effects here.',
+      score: -1.5,
+      matchedTerms: ['resummation'],
+    };
+
+    render(
+      <PaperCard
+        paper={PAPER}
+        isSelected={false}
+        passages={[passage]}
+        onToggleSelect={vi.fn()}
+        onInspect={vi.fn()}
+        onInspectPassage={onInspectPassage}
+        onSelectCategory={vi.fn()}
+      />,
+    );
+
+    expect(screen.getByText('Matched PDF Passages')).toBeInTheDocument();
+    const jumpBtn = screen.getByRole('button', { name: 'Jump to page 7 of 0704.0001' });
+    await user.click(jumpBtn);
+    expect(onInspectPassage).toHaveBeenCalledWith(PAPER, passage);
+  });
 });

@@ -205,6 +205,26 @@ describe('agent-tools, SKILL.md, and MCP server', () => {
     );
     expect(readFallback.structuredContent.version).toBe('v1');
     expect(readFallback.text).toContain('Diphoton fallback v1 body text');
+
+    await service.indexLocalPdf('0704.0001', 'v1');
+    const passageRes = await findAgentTool('search_passages')!.execute(
+      { query: 'fallback', paper_id: '0704.0001', limit: 5 },
+      ctx,
+    );
+    expect(passageRes.structuredContent.count).toBe(1);
+    expect(passageRes.text).toContain('arxiv:0704.0001 (v1, Page 1)');
+
+    const mcpPassageRes = await handleMcpMessage(
+      {
+        jsonrpc: '2.0',
+        id: 'p-1',
+        method: 'tools/call',
+        params: { name: 'search_passages', arguments: { query: 'Diphoton' } },
+      },
+      ctx,
+    );
+    expect(mcpPassageRes?.id).toBe('p-1');
+    expect((mcpPassageRes?.result as { structuredContent: { count: number } }).structuredContent.count).toBe(1);
   });
 
   it('handles MCP protocol lifecycle and renders valid SKILL.md', async () => {

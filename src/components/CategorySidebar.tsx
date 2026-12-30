@@ -67,6 +67,7 @@ export function CategorySidebar({
         {categories.map((cat) => {
           const active = selectedCategory === cat.code;
           const label = getCategoryLabel(cat.code);
+          const hasDistinctLabel = label !== cat.code;
           return (
             <button
               key={cat.code}
@@ -79,13 +80,22 @@ export function CategorySidebar({
                   ? 'bg-primary-soft text-primary font-semibold'
                   : 'text-foreground hover:bg-surface-hover',
               )}
-              title={label !== cat.code ? `${cat.code} — ${label}` : cat.code}
+              title={hasDistinctLabel ? `${label} (${cat.code})` : cat.code}
             >
-              <span className="min-w-0 truncate">
-                <span className="font-mono font-medium">{cat.code}</span>
-                {label !== cat.code && (
-                  <span className="ml-1.5 text-muted-foreground font-normal">
-                    {label}
+              <span className="min-w-0 flex-1 flex flex-col">
+                <span
+                  className={cn(
+                    'truncate',
+                    active
+                      ? 'font-semibold text-primary'
+                      : 'font-medium text-foreground',
+                  )}
+                >
+                  {label}
+                </span>
+                {hasDistinctLabel && (
+                  <span className="truncate font-mono text-[10px] font-normal text-muted-foreground">
+                    {cat.code}
                   </span>
                 )}
               </span>

@@ -4,7 +4,7 @@ import {
   IconFileTypePdf,
   IconQuote,
 } from '@tabler/icons-react';
-import type { ArxivPaper } from '../../server/types.ts';
+import type { ArxivPaper, PassageMatch } from '../../server/types.ts';
 import {
   cleanTextWhitespace,
   getArxivLinks,
@@ -16,20 +16,25 @@ import { Button } from '@/components/ui/button';
 import { Card, CardContent, CardFooter, CardHeader } from '@/components/ui/card';
 import { Checkbox } from '@/components/ui/checkbox';
 import { MathText } from '@/components/MathText';
+import { renderHighlightedText } from '@/components/MarkdownView';
 
 export interface PaperCardProps {
   paper: ArxivPaper;
   isSelected: boolean;
+  passages?: PassageMatch[];
   onToggleSelect: (paper: ArxivPaper) => void;
   onInspect: (paper: ArxivPaper, initialLayout?: 'split' | 'pdf') => void;
+  onInspectPassage?: (paper: ArxivPaper, passage: PassageMatch) => void;
   onSelectCategory: (category: string) => void;
 }
 
 export function PaperCard({
   paper,
   isSelected,
+  passages,
   onToggleSelect,
   onInspect,
+  onInspectPassage,
   onSelectCategory,
 }: PaperCardProps) {
   const links = getArxivLinks(paper);
@@ -127,6 +132,42 @@ export function PaperCard({
           <p className="text-xs text-muted-foreground line-clamp-1">
             {cleanTextWhitespace(paper.comments)}
           </p>
+        )}
+
+        {passages && passages.length > 0 && (
+          <div className="space-y-1.5 rounded-lg border border-border bg-background-subtle/70 p-2.5">
+            <p className="text-[11px] font-semibold uppercase tracking-wider text-muted-foreground">
+              Matched PDF Passages
+            </p>
+            <ul className="space-y-1.5">
+              {passages.map((passage, idx) => (
+                <li
+                  key={`${passage.canonicalId}-${passage.pageNum}-${passage.ordinal}-${idx}`}
+                  className="flex items-start gap-2 text-xs text-foreground/90"
+                >
+                  <button
+                    type="button"
+                    onClick={() => onInspectPassage?.(paper, passage)}
+                    className="shrink-0 rounded border border-primary/40 bg-primary-soft px-1.5 py-0.5 font-mono text-[11px] font-semibold text-primary hover:opacity-90 cursor-pointer"
+                    aria-label={`Jump to page ${passage.pageNum} of ${paper.id}`}
+                  >
+                    Page {passage.pageNum}
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => onInspectPassage?.(paper, passage)}
+                    className="text-left leading-snug hover:text-primary transition-colors cursor-pointer line-clamp-2"
+                  >
+                    {renderHighlightedText(
+                      passage.snippet,
+                      passage.matchedTerms,
+                      `card-p-${idx}`,
+                    )}
+                  </button>
+                </li>
+              ))}
+            </ul>
+          </div>
         )}
       </CardContent>
 

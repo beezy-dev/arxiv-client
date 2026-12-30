@@ -12,7 +12,7 @@ import { dirname } from 'node:path';
 
 const require = createRequire(import.meta.url);
 
-function openSqliteDatabase(dbPath, { readOnly = false } = {}) {
+export function openSqliteDatabase(dbPath, { readOnly = false } = {}) {
   if (typeof globalThis.Bun !== 'undefined') {
     const bunSqliteId = 'bun:' + 'sqlite';
     const { Database } = require(bunSqliteId);
@@ -23,7 +23,76 @@ function openSqliteDatabase(dbPath, { readOnly = false } = {}) {
   return readOnly ? new DatabaseSync(dbPath, { readOnly: true }) : new DatabaseSync(dbPath);
 }
 
-export const SCHEMA_VERSION = '2';
+export const SCHEMA_VERSION = '3';
+
+export function initPassageSchema(db) {
+  db.exec(`
+    CREATE TABLE IF NOT EXISTS content_files (
+      catalogue_id TEXT NOT NULL,
+      item_id TEXT NOT NULL,
+      version TEXT NOT NULL,
+      format TEXT NOT NULL DEFAULT 'pdf',
+      file_hash TEXT NOT NULL,
+      page_count INTEGER NOT NULL,
+      indexed_at TEXT NOT NULL,
+      status TEXT NOT NULL,
+      PRIMARY KEY (catalogue_id, item_id, version)
+    );
+
+    CREATE TABLE IF NOT EXISTS content_pages (
+      catalogue_id TEXT NOT NULL,
+      item_id TEXT NOT NULL,
+      version TEXT NOT NULL,
+      page_num INTEGER NOT NULL,
+      markdown TEXT NOT NULL,
+      char_count INTEGER NOT NULL,
+      has_images INTEGER NOT NULL DEFAULT 0,
+      PRIMARY KEY (catalogue_id, item_id, version, page_num)
+    );
+
+    CREATE TABLE IF NOT EXISTS content_chunks (
+      id INTEGER PRIMARY KEY,
+      content_key TEXT NOT NULL UNIQUE,
+      text TEXT NOT NULL,
+      token_est INTEGER NOT NULL,
+      page_hint INTEGER NOT NULL
+    );
+
+    CREATE TABLE IF NOT EXISTS content_occurrences (
+      id INTEGER PRIMARY KEY,
+      catalogue_id TEXT NOT NULL,
+      item_id TEXT NOT NULL,
+      version TEXT NOT NULL,
+      page_num INTEGER NOT NULL,
+      ordinal INTEGER NOT NULL,
+      chunk_id INTEGER NOT NULL REFERENCES content_chunks(id),
+      char_start INTEGER NOT NULL,
+      char_end INTEGER NOT NULL
+    );
+
+    CREATE INDEX IF NOT EXISTS idx_content_occ_item
+      ON content_occurrences(catalogue_id, item_id, version, page_num, ordinal);
+
+    CREATE INDEX IF NOT EXISTS idx_content_occ_chunk
+      ON content_occurrences(chunk_id);
+
+    CREATE VIRTUAL TABLE IF NOT EXISTS content_chunks_fts USING fts5(
+      text,
+      content='',
+      tokenize='unicode61 remove_diacritics 2'
+    );
+
+    CREATE TABLE IF NOT EXISTS content_low_text_pages (
+      catalogue_id TEXT NOT NULL,
+      item_id TEXT NOT NULL,
+      version TEXT NOT NULL,
+      page_num INTEGER NOT NULL,
+      char_count INTEGER NOT NULL,
+      has_images INTEGER NOT NULL,
+      PRIMARY KEY (catalogue_id, item_id, version, page_num)
+    );
+  `);
+}
 
 const FIELD_COLUMN_MAP = new Map([
   ['id', 'id'],
@@ -395,6 +464,7 @@ export async function buildSqliteIndex({
       INSERT INTO category_counts (category, count)
         SELECT category, COUNT(*) FROM paper_categories GROUP BY category;
     `);
+    initPassageSchema(db);
 
     const insertMeta = db.prepare('INSERT INTO meta (key, value) VALUES (?, ?)');
     insertMeta.run('schema_version', SCHEMA_VERSION);

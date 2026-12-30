@@ -29,6 +29,59 @@ export type PaperSortOrder =
   | 'id_desc';
 export type CatalogMode = 'streaming' | 'indexing' | 'indexed';
 export type PdfSource = 'auto' | 'arxiv' | 'gcs';
+export type CatalogueId = 'arxiv' | 'gutenberg' | 'personal' | (string & {});
+
+export interface PassageMatch {
+  catalogueId: CatalogueId;
+  itemId: string;
+  canonicalId: string;
+  paperId: string;
+  version: string;
+  pageNum: number;
+  ordinal: number;
+  charStart: number;
+  charEnd: number;
+  snippet: string;
+  text: string;
+  score: number;
+  matchedTerms: string[];
+}
+
+export interface PassageSearchResponse {
+  items: PassageMatch[];
+  total: number;
+  offset: number;
+  limit: number;
+  hasMore: boolean;
+  queryTimeMs: number;
+}
+
+export interface PassageIndexStatus {
+  indexedFiles: number;
+  totalChunks: number;
+  totalOccurrences: number;
+  lowTextPages: number;
+  queued: number;
+  activeItemId: string | null;
+}
+
+export interface ExtractedPageMarkdown {
+  pageNum: number;
+  markdown: string;
+  charCount: number;
+  lowText: boolean;
+  hasImages: boolean;
+}
+
+export interface DocumentMarkdownResponse {
+  catalogueId: CatalogueId;
+  itemId: string;
+  canonicalId: string;
+  version: string;
+  pageCount: number;
+  pages: ExtractedPageMarkdown[];
+  fullMarkdown: string;
+}
 
 export interface PaperQuery {
   q?: string;
@@ -64,6 +117,7 @@ export interface PaginatedPapersResponse {
   mode: CatalogMode;
   partial: boolean;
   queryTimeMs: number;
+  matchedPassages?: Record<string, PassageMatch[]>;
 }
 
 export interface CategoryCount {

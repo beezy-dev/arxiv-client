@@ -1,0 +1,596 @@
+import { mkdirSync } from 'node:fs';
+import { dirname } from 'node:path';
+import type {
+  CatalogueId,
+  DocumentMarkdownResponse,
+  ExtractedPageMarkdown,
+  PassageMatch,
+  PassageSearchResponse,
+} from './types.ts';
+import { toCanonicalId, type TextChunk } from './chunker.ts';
+import {
+  initPassageSchema,
+  openSqliteDatabase,
+  sanitizeFtsQuery,
+  type SqliteDatabaseLike,
+} from './sqlite-core.mjs';
+
+export const LOW_TEXT_CHAR_THRESHOLD = 80;
+
+export interface IndexedContentFileRecord {
+  catalogue_id: string;
+  item_id: string;
+  version: string;
+  format: string;
+  file_hash: string;
+  page_count: number;
+  indexed_at: string;
+  status: string;
+}
+
+export interface UpsertIndexedPageInput {
+  pageNum: number;
+  markdown: string;
+  charCount: number;
+  hasImages: boolean;
+  chunks: TextChunk[];
+}
+
+export interface UpsertIndexedDocumentInput {
+  catalogueId: CatalogueId;
+  itemId: string;
+  version: string;
+  format?: string;
+  fileHash: string;
+  pages: UpsertIndexedPageInput[];
+}
+
+export interface UpsertIndexedDocumentResult {
+  catalogueId: CatalogueId;
+  itemId: string;
+  canonicalId: string;
+  version: string;
+  pageCount: number;
+  totalChunks: number;
+  newChunks: number;
+  reusedChunks: number;
+  lowTextPages: number;
+}
+
+export interface SearchPassagesOptions {
+  q: string;
+  catalogueId?: CatalogueId;
+  itemId?: string;
+  itemIds?: string[];
+  limit?: number;
+  offset?: number;
+}
+
+export interface PassageStoreStats {
+  indexedFiles: number;
+  totalChunks: number;
+  totalOccurrences: number;
+  lowTextPages: number;
+}
+
+export function extractQueryTerms(query: string): string[] {
+  if (!query) return [];
+  const seen = new Set<string>();
+  const terms: string[] = [];
+  for (const raw of query.split(/\s+/)) {
+    const clean = raw.replace(/^["'()]+|["'(),.;:!?]+$/g, '').trim();
+    if (clean.length < 2) continue;
+    const key = clean.toLowerCase();
+    if (!seen.has(key)) {
+      seen.add(key);
+      terms.push(clean);
+    }
+  }
+  return terms;
+}
+
+/**
+ * Generates a centered excerpt in TypeScript because contentless FTS5 tables
+ * (`content=''`) do not support SQLite's built-in `snippet()` function.
+ */
+export function buildPassageExcerpt(
+  text: string,
+  query: string,
+  maxLen = 240,
+): { snippet: string; matchedTerms: string[] } {
+  const flat = text.replace(/\s+/g, ' ').trim();
+  if (!flat) {
+    return { snippet: '', matchedTerms: [] };
+  }
+  const lower = flat.toLowerCase();
+  const terms = extractQueryTerms(query);
+  const matchedTerms: string[] = [];
+  let firstMatchIdx = -1;
+
+  for (const term of terms) {
+    const idx = lower.indexOf(term.toLowerCase());
+    if (idx !== -1) {
+      matchedTerms.push(term);
+      if (firstMatchIdx === -1 || idx < firstMatchIdx) {
+        firstMatchIdx = idx;
+      }
+    }
+  }
+
+  if (flat.length <= maxLen) {
+    return { snippet: flat, matchedTerms };
+  }
+
+  const center = firstMatchIdx === -1 ? 0 : firstMatchIdx;
+  let start = Math.max(0, center - Math.floor(maxLen * 0.35));
+  let end = Math.min(flat.length, start + maxLen);
+  if (end === flat.length) {
+    start = Math.max(0, end - maxLen);
+  }
+
+  if (start > 0) {
+    const ws = flat.indexOf(' ', start);
+    if (ws !== -1 && ws < start + 24) {
+      start = ws + 1;
+    }
+  }
+  if (end < flat.length) {
+    const ws = flat.lastIndexOf(' ', end);
+    if (ws > start + Math.floor(maxLen * 0.6)) {
+      end = ws;
+    }
+  }
+
+  const prefix = start > 0 ? '…' : '';
+  const suffix = end < flat.length ? '…' : '';
+  return {
+    snippet: `${prefix}${flat.slice(start, end).trim()}${suffix}`,
+    matchedTerms,
+  };
+}
+
+function isLockError(err: unknown): boolean {
+  const msg = err instanceof Error ? err.message : String(err);
+  return /SQLITE_BUSY|database is locked|SQLITE_LOCKED/i.test(msg);
+}
+
+export class PassageStore {
+  readonly dbPath: string;
+  private readonly db: SqliteDatabaseLike;
+
+  constructor(dbPath: string) {
+    this.dbPath = dbPath;
+    mkdirSync(dirname(dbPath), { recursive: true });
+    this.db = openSqliteDatabase(dbPath, { readOnly: false });
+    this.db.exec(`
+      PRAGMA journal_mode = WAL;
+      PRAGMA synchronous = NORMAL;
+      PRAGMA busy_timeout = 5000;
+      PRAGMA temp_store = MEMORY;
+    `);
+    initPassageSchema(this.db);
+  }
+
+  private runWriteTransaction<T>(fn: () => T): T {
+    const maxRetries = 5;
+    for (let attempt = 0; attempt <= maxRetries; attempt += 1) {
+      try {
+        this.db.exec('BEGIN IMMEDIATE');
+        try {
+          const result = fn();
+          this.db.exec('COMMIT');
+          return result;
+        } catch (innerErr) {
+          try {
+            this.db.exec('ROLLBACK');
+          } catch {
+            // ignore rollback error
+          }
+          throw innerErr;
+        }
+      } catch (err) {
+        if (!isLockError(err) || attempt === maxRetries) {
+          throw err;
+        }
+        const waitMs = 20 * (attempt + 1);
+        const until = Date.now() + waitMs;
+        while (Date.now() < until) {
+          // short synchronous spin backoff between SQLITE_BUSY retries
+        }
+      }
+    }
+    throw new Error('Failed to acquire write lock.');
+  }
+
+  getIndexedFile(
+    catalogueId: CatalogueId,
+    itemId: string,
+    version: string,
+  ): IndexedContentFileRecord | null {
+    const row = this.db
+      .prepare(
+        `SELECT catalogue_id, item_id, version, format, file_hash, page_count, indexed_at, status
+         FROM content_files
+         WHERE catalogue_id = ? AND item_id = ? AND version = ?`,
+      )
+      .get(catalogueId, itemId, version);
+    return (row as IndexedContentFileRecord | undefined) ?? null;
+  }
+
+  upsertIndexedDocument(
+    input: UpsertIndexedDocumentInput,
+  ): UpsertIndexedDocumentResult {
+    const format = input.format ?? 'pdf';
+    const indexedAt = new Date().toISOString();
+    const canonicalId = toCanonicalId(input.catalogueId, input.itemId);
+
+    return this.runWriteTransaction(() => {
+      this.db
+        .prepare(
+          'DELETE FROM content_occurrences WHERE catalogue_id = ? AND item_id = ? AND version = ?',
+        )
+        .run(input.catalogueId, input.itemId, input.version);
+      this.db
+        .prepare(
+          'DELETE FROM content_pages WHERE catalogue_id = ? AND item_id = ? AND version = ?',
+        )
+        .run(input.catalogueId, input.itemId, input.version);
+      this.db
+        .prepare(
+          'DELETE FROM content_low_text_pages WHERE catalogue_id = ? AND item_id = ? AND version = ?',
+        )
+        .run(input.catalogueId, input.itemId, input.version);
+
+      const insertPage = this.db.prepare(
+        `INSERT INTO content_pages (
+          catalogue_id, item_id, version, page_num, markdown, char_count, has_images
+        ) VALUES (?, ?, ?, ?, ?, ?, ?)`,
+      );
+      const insertLowText = this.db.prepare(
+        `INSERT INTO content_low_text_pages (
+          catalogue_id, item_id, version, page_num, char_count, has_images
+        ) VALUES (?, ?, ?, ?, ?, ?)`,
+      );
+      const findChunkByKey = this.db.prepare(
+        'SELECT id FROM content_chunks WHERE content_key = ?',
+      );
+      const insertChunk = this.db.prepare(
+        'INSERT INTO content_chunks (content_key, text, token_est, page_hint) VALUES (?, ?, ?, ?)',
+      );
+      const insertFts = this.db.prepare(
+        'INSERT INTO content_chunks_fts (rowid, text) VALUES (?, ?)',
+      );
+      const insertOcc = this.db.prepare(
+        `INSERT INTO content_occurrences (
+          catalogue_id, item_id, version, page_num, ordinal, chunk_id, char_start, char_end
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+      );
+
+      let totalChunks = 0;
+      let newChunks = 0;
+      let reusedChunks = 0;
+      let lowTextPages = 0;
+
+      for (const page of input.pages) {
+        const hasImagesInt = page.hasImages ? 1 : 0;
+        insertPage.run(
+          input.catalogueId,
+          input.itemId,
+          input.version,
+          page.pageNum,
+          page.markdown,
+          page.charCount,
+          hasImagesInt,
+        );
+
+        if (page.charCount < LOW_TEXT_CHAR_THRESHOLD) {
+          insertLowText.run(
+            input.catalogueId,
+            input.itemId,
+            input.version,
+            page.pageNum,
+            page.charCount,
+            hasImagesInt,
+          );
+          lowTextPages += 1;
+        }
+
+        for (const chunk of page.chunks) {
+          totalChunks += 1;
+          const existing = findChunkByKey.get(chunk.contentKey) as
+            | { id: number | bigint }
+            | undefined;
+          let chunkId: number;
+          if (existing) {
+            chunkId = Number(existing.id);
+            reusedChunks += 1;
+          } else {
+            const res = insertChunk.run(
+              chunk.contentKey,
+              chunk.text,
+              chunk.tokenEst,
+              page.pageNum,
+            );
+            chunkId = Number(res.lastInsertRowid);
+            insertFts.run(chunkId, chunk.text);
+            newChunks += 1;
+          }
+
+          insertOcc.run(
+            input.catalogueId,
+            input.itemId,
+            input.version,
+            page.pageNum,
+            chunk.ordinal,
+            chunkId,
+            chunk.charStart,
+            chunk.charEnd,
+          );
+        }
+      }
+
+      this.db
+        .prepare(
+          `INSERT INTO content_files (
+            catalogue_id, item_id, version, format, file_hash, page_count, indexed_at, status
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, 'indexed')
+          ON CONFLICT(catalogue_id, item_id, version) DO UPDATE SET
+            format = excluded.format,
+            file_hash = excluded.file_hash,
+            page_count = excluded.page_count,
+            indexed_at = excluded.indexed_at,
+            status = excluded.status`,
+        )
+        .run(
+          input.catalogueId,
+          input.itemId,
+          input.version,
+          format,
+          input.fileHash,
+          input.pages.length,
+          indexedAt,
+        );
+
+      return {
+        catalogueId: input.catalogueId,
+        itemId: input.itemId,
+        canonicalId,
+        version: input.version,
+        pageCount: input.pages.length,
+        totalChunks,
+        newChunks,
+        reusedChunks,
+        lowTextPages,
+      };
+    });
+  }
+
+  getDocumentMarkdown(
+    catalogueId: CatalogueId,
+    itemId: string,
+    version: string,
+  ): DocumentMarkdownResponse | null {
+    const file = this.getIndexedFile(catalogueId, itemId, version);
+    if (!file || file.status !== 'indexed') {
+      return null;
+    }
+
+    const rows = this.db
+      .prepare(
+        `SELECT page_num, markdown, char_count, has_images
+         FROM content_pages
+         WHERE catalogue_id = ? AND item_id = ? AND version = ?
+         ORDER BY page_num ASC`,
+      )
+      .all(catalogueId, itemId, version) as Array<{
+      page_num: number;
+      markdown: string;
+      char_count: number;
+      has_images: number;
+    }>;
+
+    const pages: ExtractedPageMarkdown[] = rows.map((row) => ({
+      pageNum: Number(row.page_num),
+      markdown: row.markdown,
+      charCount: Number(row.char_count),
+      lowText: Number(row.char_count) < LOW_TEXT_CHAR_THRESHOLD,
+      hasImages: Boolean(row.has_images),
+    }));
+
+    const fullMarkdown = pages
+      .map(
+        (p) =>
+          `## Page ${p.pageNum}\n\n${p.markdown || '_No extractable text on this page._'}`,
+      )
+      .join('\n\n---\n\n');
+
+    return {
+      catalogueId,
+      itemId,
+      canonicalId: toCanonicalId(catalogueId, itemId),
+      version,
+      pageCount: pages.length,
+      pages,
+      fullMarkdown,
+    };
+  }
+
+  searchPassages(options: SearchPassagesOptions): PassageSearchResponse {
+    const start = Date.now();
+    const limit = Math.min(100, Math.max(1, Math.floor(options.limit ?? 20)));
+    const offset = Math.max(0, Math.floor(options.offset ?? 0));
+    const ftsQuery = sanitizeFtsQuery(options.q ?? '', 'all');
+
+    if (!ftsQuery) {
+      return {
+        items: [],
+        total: 0,
+        offset,
+        limit,
+        hasMore: false,
+        queryTimeMs: Date.now() - start,
+      };
+    }
+
+    if (Array.isArray(options.itemIds) && options.itemIds.length === 0) {
+      return {
+        items: [],
+        total: 0,
+        offset,
+        limit,
+        hasMore: false,
+        queryTimeMs: Date.now() - start,
+      };
+    }
+
+    const where: string[] = ['content_chunks_fts MATCH ?'];
+    const params: unknown[] = [ftsQuery];
+
+    if (options.catalogueId) {
+      where.push('co.catalogue_id = ?');
+      params.push(options.catalogueId);
+    }
+    if (options.itemId) {
+      where.push('co.item_id = ?');
+      params.push(options.itemId);
+    } else if (Array.isArray(options.itemIds)) {
+      where.push('co.item_id IN (SELECT value FROM json_each(?))');
+      params.push(JSON.stringify(options.itemIds));
+    }
+
+    const whereSql = where.join(' AND ');
+    const countRow = this.db
+      .prepare(
+        `SELECT COUNT(*) AS cnt
+         FROM content_chunks_fts
+         INNER JOIN content_occurrences co ON co.chunk_id = content_chunks_fts.rowid
+         WHERE ${whereSql}`,
+      )
+      .get(...params) as { cnt: number };
+    const total = Number(countRow.cnt);
+
+    const rows = this.db
+      .prepare(
+        `SELECT
+           co.catalogue_id,
+           co.item_id,
+           co.version,
+           co.page_num,
+           co.ordinal,
+           co.char_start,
+           co.char_end,
+           cc.text,
+           bm25(content_chunks_fts) AS rank
+         FROM content_chunks_fts
+         INNER JOIN content_chunks cc ON cc.id = content_chunks_fts.rowid
+         INNER JOIN content_occurrences co ON co.chunk_id = cc.id
+         WHERE ${whereSql}
+         ORDER BY rank ASC, co.page_num ASC, co.ordinal ASC
+         LIMIT ? OFFSET ?`,
+      )
+      .all(...params, limit, offset) as Array<{
+      catalogue_id: string;
+      item_id: string;
+      version: string;
+      page_num: number;
+      ordinal: number;
+      char_start: number;
+      char_end: number;
+      text: string;
+      rank: number;
+    }>;
+
+    const items: PassageMatch[] = rows.map((row) => {
+      const { snippet, matchedTerms } = buildPassageExcerpt(row.text, options.q);
+      return {
+        catalogueId: row.catalogue_id,
+        itemId: row.item_id,
+        canonicalId: toCanonicalId(row.catalogue_id, row.item_id),
+        paperId: row.item_id,
+        version: row.version,
+        pageNum: Number(row.page_num),
+        ordinal: Number(row.ordinal),
+        charStart: Number(row.char_start),
+        charEnd: Number(row.char_end),
+        snippet,
+        text: row.text,
+        score: Number(row.rank),
+        matchedTerms,
+      };
+    });
+
+    return {
+      items,
+      total,
+      offset,
+      limit,
+      hasMore: offset + items.length < total,
+      queryTimeMs: Date.now() - start,
+    };
+  }
+
+  getPassagesForItems(
+    catalogueId: CatalogueId,
+    itemIds: string[],
+    q: string,
+    maxPerItem = 2,
+  ): Record<string, PassageMatch[]> {
+    const grouped: Record<string, PassageMatch[]> = {};
+    if (!q.trim() || itemIds.length === 0) return grouped;
+
+    const res = this.searchPassages({
+      q,
+      catalogueId,
+      itemIds,
+      limit: Math.min(100, itemIds.length * Math.max(1, maxPerItem) * 2),
+      offset: 0,
+    });
+
+    for (const match of res.items) {
+      const bucket = grouped[match.itemId] ?? [];
+      if (bucket.length < maxPerItem) {
+        bucket.push(match);
+        grouped[match.itemId] = bucket;
+      }
+    }
+    return grouped;
+  }
+
+  getStats(): PassageStoreStats {
+    const indexedFiles = Number(
+      (
+        this.db
+          .prepare("SELECT COUNT(*) AS cnt FROM content_files WHERE status = 'indexed'")
+          .get() as { cnt: number }
+      ).cnt,
+    );
+    const totalChunks = Number(
+      (this.db.prepare('SELECT COUNT(*) AS cnt FROM content_chunks').get() as { cnt: number })
+        .cnt,
+    );
+    const totalOccurrences = Number(
+      (
+        this.db
+          .prepare('SELECT COUNT(*) AS cnt FROM content_occurrences')
+          .get() as { cnt: number }
+      ).cnt,
+    );
+    const lowTextPages = Number(
+      (
+        this.db
+          .prepare('SELECT COUNT(*) AS cnt FROM content_low_text_pages')
+          .get() as { cnt: number }
+      ).cnt,
+    );
+
+    return { indexedFiles, totalChunks, totalOccurrences, lowTextPages };
+  }
+
+  close(): void {
+    try {
+      this.db.close();
+    } catch {
+      // ignore close errors
+    }
+  }
+}

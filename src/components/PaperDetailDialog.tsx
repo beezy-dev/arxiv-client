@@ -29,6 +29,9 @@ export type DialogLayoutMode = 'split' | 'metadata' | 'pdf';
 export interface PaperDetailDialogProps {
   paper: ArxivPaper | null;
   initialLayout?: DialogLayoutMode;
+  initialPage?: number;
+  initialVersion?: string;
+  highlightQuery?: string;
   isSelected: boolean;
   onToggleSelect: (paper: ArxivPaper) => void;
   onSelectCategory: (category: string) => void;
@@ -40,6 +43,9 @@ export interface PaperDetailDialogProps {
 export function PaperDetailDialog({
   paper,
   initialLayout = 'split',
+  initialPage,
+  initialVersion,
+  highlightQuery,
   isSelected,
   onToggleSelect,
   onSelectCategory,
@@ -473,6 +479,9 @@ export function PaperDetailDialog({
               <div className="min-h-0 h-full">
                 <PdfReader
                   paper={paper}
+                  initialPage={initialPage}
+                  initialVersion={initialVersion}
+                  highlightQuery={highlightQuery}
                   onNotify={onNotify}
                   onDownloaded={onDownloaded}
                   className="h-full"

@@ -7,6 +7,7 @@ import type {
   PaginatedPapersResponse,
   PaperSearchField,
   PaperSortOrder,
+  PassageMatch,
 } from '../server/types.ts';
 import {
   fetchCategories,
@@ -85,6 +86,9 @@ export function App() {
   // Selected paper for modal + embedded PDF reader
   const [activePaper, setActivePaper] = useState<ArxivPaper | null>(null);
   const [dialogLayout, setDialogLayout] = useState<DialogLayoutMode>('split');
+  const [dialogInitialPage, setDialogInitialPage] = useState<number | undefined>(undefined);
+  const [dialogInitialVersion, setDialogInitialVersion] = useState<string | undefined>(undefined);
+  const [dialogHighlightQuery, setDialogHighlightQuery] = useState<string | undefined>(undefined);
 
   // Bulk GCS download queue
   const [selectedQueue, setSelectedQueue] = useState<ArxivPaper[]>(() =>
@@ -268,9 +272,23 @@ export function App() {
   const handleInspect = useCallback(
     (paper: ArxivPaper, initialLayout: DialogLayoutMode = 'split') => {
       setDialogLayout(initialLayout);
+      setDialogInitialPage(undefined);
+      setDialogInitialVersion(undefined);
+      setDialogHighlightQuery(debouncedQuery.trim() || undefined);
       setActivePaper(paper);
     },
-    [],
+    [debouncedQuery],
+  );
+
+  const handleInspectPassage = useCallback(
+    (paper: ArxivPaper, passage: PassageMatch) => {
+      setDialogLayout('split');
+      setDialogInitialPage(passage.pageNum);
+      setDialogInitialVersion(passage.version);
+      setDialogHighlightQuery(debouncedQuery.trim() || passage.matchedTerms.join(' ') || undefined);
+      setActivePaper(paper);
+    },
+    [debouncedQuery],
   );
 
   const handleSelectCategory = useCallback((code: string) => {
@@ -482,8 +500,10 @@ export function App() {
                           key={paper.id}
                           paper={paper}
                           isSelected={selectedIds.has(paper.id)}
+                          passages={results.matchedPassages?.[paper.id]}
                           onToggleSelect={toggleSelectPaper}
                           onInspect={handleInspect}
+                          onInspectPassage={handleInspectPassage}
                           onSelectCategory={handleSelectCategory}
                         />
                       ))}
@@ -493,8 +513,10 @@ export function App() {
                       <PaperTable
                         papers={results.items}
                         selectedIds={selectedIds}
+                        matchedPassages={results.matchedPassages}
                         onToggleSelect={toggleSelectPaper}
                         onInspect={handleInspect}
+                        onInspectPassage={handleInspectPassage}
                         onSelectCategory={handleSelectCategory}
                       />
                     </div>
@@ -551,10 +573,18 @@ export function App() {
       <PaperDetailDialog
         paper={activePaper}
         initialLayout={dialogLayout}
+        initialPage={dialogInitialPage}
+        initialVersion={dialogInitialVersion}
+        highlightQuery={dialogHighlightQuery}
         isSelected={activePaper ? selectedIds.has(activePaper.id) : false}
         onToggleSelect={toggleSelectPaper}
         onSelectCategory={handleSelectCategory}
-        onClose={() => setActivePaper(null)}
+        onClose={() => {
+          setActivePaper(null);
+          setDialogInitialPage(undefined);
+          setDialogInitialVersion(undefined);
+          setDialogHighlightQuery(undefined);
+        }}
         onNotify={announce}
         onDownloaded={() => {
           if (downloadedOnly) {

@@ -110,9 +110,25 @@ export function listDownloadedArxivIds(
   localPdfDir: string | undefined,
 ): Set<string> {
   const ids = new Set<string>();
-  if (!localPdfDir) return ids;
+  for (const file of listDownloadedPdfFiles(localPdfDir)) {
+    ids.add(file.id);
+  }
+  return ids;
+}
+
+export interface DownloadedPdfFile {
+  id: string;
+  version: string;
+  filePath: string;
+}
+
+export function listDownloadedPdfFiles(
+  localPdfDir: string | undefined,
+): DownloadedPdfFile[] {
+  const files: DownloadedPdfFile[] = [];
+  if (!localPdfDir) return files;
   const resolvedRoot = path.resolve(localPdfDir);
-  if (!existsSync(resolvedRoot)) return ids;
+  if (!existsSync(resolvedRoot)) return files;
 
   const walk = (dir: string) => {
     let entries;
@@ -128,14 +144,16 @@ export function listDownloadedArxivIds(
       } else if (entry.isFile()) {
         const parsedId = parseArxivIdFromPdfPath(fullPath, resolvedRoot);
         if (parsedId) {
-          ids.add(parsedId);
+          const verMatch = /(v\d+)\.pdf$/i.exec(entry.name);
+          const version = verMatch ? verMatch[1].toLowerCase() : 'v1';
+          files.push({ id: parsedId, version, filePath: fullPath });
         }
       }
     }
   };
 
   walk(resolvedRoot);
-  return ids;
+  return files;
 }
 
 export function findLocalPdfPath(

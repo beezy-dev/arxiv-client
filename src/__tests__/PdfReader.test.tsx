@@ -7,12 +7,24 @@ const renderMock = vi.fn(() => ({
   promise: Promise.resolve(),
   cancel: vi.fn(),
 }));
+const getTextContentMock = vi.fn(async () => ({
+  items: [
+    {
+      str: 'Prompt diphoton cross section',
+      transform: [1, 0, 0, 1, 72, 700],
+      width: 160,
+      height: 12,
+    },
+  ],
+}));
 const getPageMock = vi.fn(async () => ({
   getViewport: ({ scale }: { scale: number }) => ({
     width: 600 * scale,
     height: 800 * scale,
+    transform: [scale, 0, 0, -scale, 0, 800 * scale],
   }),
   render: renderMock,
+  getTextContent: getTextContentMock,
 }));
 const destroyDocMock = vi.fn(async () => {});
 const getDocumentMock = vi.fn();
@@ -178,11 +190,11 @@ describe('PdfReader', () => {
     await user.click(screen.getByRole('button', { name: /Zoom in PDF/i }));
     expect(screen.getByText('140%')).toBeInTheDocument();
 
-    // Switch to Native iframe viewer
+    // Switch to Native iframe viewer (should preserve page 2 via #page=2)
     await user.click(screen.getByRole('button', { name: 'Native' }));
     const iframe = screen.getByTitle('PDF document for 0704.0001');
     expect(iframe).toBeInTheDocument();
-    expect(iframe).toHaveAttribute('src', '/api/pdf/0704.0001?version=v2');
+    expect(iframe).toHaveAttribute('src', '/api/pdf/0704.0001?version=v2#page=2');
 
     // Switch to version that isn't downloaded yet -> shows Download button
     await user.selectOptions(
@@ -258,6 +270,74 @@ describe('PdfReader', () => {
     await user.click(screen.getByRole('button', { name: 'Download' }));
     await waitFor(() => {
       expect(screen.getByText('/ 3')).toBeInTheDocument();
+    });
+  });
+
+  it('jumps to initialPage/initialVersion, renders highlight overlays, and supports Markdown & Side-by-Side modes', async () => {
+    const fetchSpy = vi
+      .spyOn(globalThis, 'fetch')
+      .mockResolvedValueOnce(
+        new Response(
+          JSON.stringify({
+            id: '0704.0001',
+            version: 'v1',
+            downloaded: true,
+            sizeBytes: 4096,
+            relativePath: 'arxiv/arxiv/pdf/0704/0704.0001v1.pdf',
+            source: 'local',
+          }),
+          { status: 200, headers: { 'content-type': 'application/json' } },
+        ),
+      )
+      .mockResolvedValueOnce(
+        new Response(
+          JSON.stringify({
+            catalogueId: 'arxiv',
+            itemId: '0704.0001',
+            canonicalId: 'arxiv:0704.0001',
+            version: 'v1',
+            pageCount: 3,
+            pages: [
+              { pageNum: 1, markdown: '### Intro\nPage one body', charCount: 24, lowText: false, hasImages: false },
+              { pageNum: 2, markdown: '### Methods\nPage two body', charCount: 25, lowText: false, hasImages: false },
+              { pageNum: 3, markdown: '### Results\nDiphoton peak confirmed.', charCount: 36, lowText: false, hasImages: false },
+            ],
+            fullMarkdown: '## Page 1\n\nIntro',
+          }),
+          { status: 200, headers: { 'content-type': 'application/json' } },
+        ),
+      );
+
+    const user = userEvent.setup();
+    render(
+      <PdfReader
+        paper={PAPER}
+        initialPage={3}
+        initialVersion="v1"
+        highlightQuery="diphoton"
+      />,
+    );
+
+    await waitFor(() => {
+      expect(getPageMock).toHaveBeenCalledWith(3);
+    });
+    await waitFor(() => {
+      expect(screen.getAllByTestId('pdf-highlight-box').length).toBeGreaterThan(0);
+    });
+
+    await user.click(screen.getByRole('button', { name: 'Markdown' }));
+    await waitFor(() => {
+      expect(screen.getByRole('heading', { level: 3, name: 'Results' })).toBeInTheDocument();
+    });
+    expect(fetchSpy).toHaveBeenCalledWith(
+      '/api/passages/markdown/0704.0001?version=v1',
+      expect.objectContaining({ signal: expect.any(AbortSignal) }),
+    );
+
+    await user.click(screen.getByRole('button', { name: 'Side-by-Side' }));
+    await waitFor(() => {
+      expect(screen.getByRole('heading', { level: 3, name: 'Results' })).toBeInTheDocument();
+      expect(screen.getByLabelText(/Page 3 of 3 for 0704.0001/)).toBeInTheDocument();
     });
   });
 });
