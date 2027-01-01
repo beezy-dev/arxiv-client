@@ -1,12 +1,12 @@
 import {
   IconBook2,
   IconChartDots,
-  IconCloudDownload,
   IconColumns,
   IconDatabase,
   IconDeviceDesktop,
   IconMoon,
   IconRefresh,
+  IconSettings,
   IconSun,
 } from '@tabler/icons-react';
 import type { IndexStatus } from '../../server/types.ts';
@@ -15,7 +15,7 @@ import { Badge } from '@/components/ui/badge';
 import { Button } from '@/components/ui/button';
 import { cn } from '@/lib/utils';
 
-export type AppSection = 'catalogue' | 'map' | 'compare' | 'bulk';
+export type AppSection = 'catalogue' | 'map' | 'compare' | 'settings';
 
 export interface HeaderProps {
   activeSection: AppSection;
@@ -148,17 +148,17 @@ export function Header({
           </button>
           <button
             type="button"
-            onClick={() => onSelectSection('bulk')}
-            aria-current={activeSection === 'bulk' ? 'page' : undefined}
+            onClick={() => onSelectSection('settings')}
+            aria-current={activeSection === 'settings' ? 'page' : undefined}
             className={cn(
               'inline-flex items-center gap-1.5 rounded-md px-3 py-1.5 text-sm font-medium transition-colors cursor-pointer min-h-8',
-              activeSection === 'bulk'
+              activeSection === 'settings'
                 ? 'bg-surface text-foreground shadow-xs'
                 : 'text-muted-foreground hover:text-foreground',
             )}
           >
-            <IconCloudDownload className="size-4" aria-hidden="true" />
-            <span>Sources &amp; Bulk</span>
+            <IconSettings className="size-4" aria-hidden="true" />
+            <span>Settings</span>
             {selectedCount > 0 && (
               <span className="ml-0.5 inline-flex min-w-5 items-center justify-center rounded-full bg-primary px-1.5 text-[11px] font-semibold text-primary-foreground">
                 {selectedCount}

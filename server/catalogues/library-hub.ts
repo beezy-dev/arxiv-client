@@ -88,11 +88,19 @@ export class LibraryHub {
     if (catalogueId === 'gutenberg') return this.gutenberg.getFacets(limit);
     if (catalogueId === 'personal') return this.personal.getFacets(limit);
     if (catalogueId === 'all') {
-      return [
-        ...this.arxiv.getFacets(15),
-        ...this.gutenberg.getFacets(15),
-        ...this.personal.getFacets(10),
-      ].slice(0, limit);
+      const arxivLimit = Math.min(limit, 50);
+      const seen = new Set<string>();
+      const combined: CatalogueFacet[] = [];
+      for (const facet of [
+        ...this.arxiv.getFacets(arxivLimit),
+        ...this.gutenberg.getFacets(25),
+        ...this.personal.getFacets(15),
+      ]) {
+        if (seen.has(facet.value)) continue;
+        seen.add(facet.value);
+        combined.push(facet);
+      }
+      return combined.slice(0, limit);
     }
     return [];
   }

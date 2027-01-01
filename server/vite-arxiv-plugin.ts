@@ -21,6 +21,7 @@ import {
 import type { IndexingTier, SemanticSettings } from './embeddings/semantic-service.ts';
 import { renderSkillMarkdown } from './agent-skill.ts';
 import { handleMcpMessage } from './mcp-server.ts';
+import { listPathCompletions } from './path-autocomplete.ts';
 import {
   downloadAndSavePdf,
   getLocalPdfStatus,
@@ -608,6 +609,54 @@ function createApiMiddleware(
         return;
       }
 
+      if (req.method === 'GET' && pathname === '/api/fs/autocomplete') {
+        const partial = url.searchParams.get('path') ?? '';
+        const kind =
+          url.searchParams.get('kind') === 'directory' ? 'directory' : 'file';
+        sendJson(res, 200, listPathCompletions(partial, kind));
+        return;
+      }
+
+      if (req.method === 'GET' && pathname === '/api/settings/arxiv') {
+        sendJson(res, 200, service.getArxivSettings());
+        return;
+      }
+
+      if (req.method === 'POST' && pathname === '/api/settings/arxiv/validate') {
+        let body: { metadataPath?: unknown };
+        try {
+          body = (await readJsonBody(req)) as typeof body;
+        } catch {
+          sendJson(res, 400, { error: 'Invalid JSON request body.' });
+          return;
+        }
+        if (typeof body?.metadataPath !== 'string') {
+          sendJson(res, 400, { error: 'Missing required field: metadataPath' });
+          return;
+        }
+        sendJson(res, 200, service.inspectMetadataPath(body.metadataPath));
+        return;
+      }
+
+      if (req.method === 'POST' && pathname === '/api/settings/arxiv') {
+        let body: { metadataPath?: unknown; rebuild?: unknown };
+        try {
+          body = (await readJsonBody(req)) as typeof body;
+        } catch {
+          sendJson(res, 400, { error: 'Invalid JSON request body.' });
+          return;
+        }
+        if (typeof body?.metadataPath !== 'string' || !body.metadataPath.trim()) {
+          sendJson(res, 400, { error: 'Missing required field: metadataPath' });
+          return;
+        }
+        const updated = await service.setMetadataPath(body.metadataPath, {
+          autoRebuild: body.rebuild !== false,
+        });
+        sendJson(res, 200, updated);
+        return;
+      }
+
       if (req.method === 'GET' && pathname === '/api/passages/status') {
         sendJson(res, 200, service.getPassageStatus());
         return;
@@ -864,6 +913,7 @@ export function arxivApiPlugin(options: ArxivApiPluginOptions = {}): Plugin {
       cacheDir,
       localPdfDir,
       autoIndex: options.autoIndex ?? true,
+      allowPersistedSettings: !(options.metadataPath || process.env.ARXIV_METADATA_PATH),
     });
     hub = new LibraryHub({ service });
 

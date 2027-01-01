@@ -256,11 +256,14 @@ export function PdfReader({
     return () => controller.abort();
   }, [isDownloaded, viewMode, paper.id, selectedVersion]);
 
-  const needsPdfJs = isDownloaded && viewMode !== 'markdown' && engine === 'pdfjs';
+  const needsPdfJs =
+    isDownloaded &&
+    (viewMode === 'side-by-side' || (viewMode === 'pdf' && engine === 'pdfjs'));
 
   // Only load into PDF.js once the file is confirmed stored locally
   useEffect(() => {
     if (!needsPdfJs) {
+      setPdfDoc(null);
       setLoading(false);
       return;
     }
@@ -490,7 +493,7 @@ export function PdfReader({
   };
 
   const currentMarkdownPage = useMemo(() => {
-    if (!markdownDoc) return null;
+    if (!markdownDoc || !Array.isArray(markdownDoc.pages)) return null;
     return markdownDoc.pages.find((p) => p.pageNum === pageNum) ?? markdownDoc.pages[0] ?? null;
   }, [markdownDoc, pageNum]);
 
@@ -554,7 +557,7 @@ export function PdfReader({
 
     const showAll = !syncedSinglePage && markdownScope === 'all';
     const pagesToShow = showAll
-      ? markdownDoc.pages
+      ? (Array.isArray(markdownDoc.pages) ? markdownDoc.pages : [])
       : currentMarkdownPage
         ? [currentMarkdownPage]
         : [];
@@ -673,7 +676,7 @@ export function PdfReader({
     <section
       aria-label={`Embedded PDF reader for ${paper.id}`}
       className={cn(
-        'flex h-full min-h-[420px] flex-col overflow-hidden rounded-lg border border-border bg-background-subtle',
+        '@container flex h-full min-h-[420px] flex-col overflow-hidden rounded-lg border border-border bg-background-subtle',
         className,
       )}
     >
@@ -971,7 +974,7 @@ export function PdfReader({
         className={cn(
           'relative flex-1 overflow-auto p-4',
           viewMode === 'side-by-side' && isDownloaded
-            ? 'grid grid-cols-1 xl:grid-cols-2 gap-4 min-h-0'
+            ? 'grid grid-cols-1 @3xl:grid-cols-2 gap-4 min-h-0'
             : 'flex flex-col items-center justify-start',
         )}
       >

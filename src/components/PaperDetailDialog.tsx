@@ -1,5 +1,6 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
 import {
+  IconArrowLeft,
   IconCheck,
   IconCopy,
   IconExternalLink,
@@ -23,6 +24,7 @@ import { Button } from '@/components/ui/button';
 import { Separator } from '@/components/ui/separator';
 import { MathText } from '@/components/MathText';
 import { PdfReader } from '@/components/PdfReader';
+import { ReaderShell, type ReaderVariant } from '@/components/ReaderShell';
 import { cn } from '@/lib/utils';
 
 export type DialogLayoutMode = 'split' | 'metadata' | 'pdf';
@@ -40,6 +42,7 @@ export interface PaperDetailDialogProps {
   onNotify: (message: string) => void;
   onDownloaded?: (paper: ArxivPaper) => void;
   onFindSimilar?: (paper: ArxivPaper) => void;
+  variant?: ReaderVariant;
 }
 
 export function PaperDetailDialog({
@@ -55,8 +58,16 @@ export function PaperDetailDialog({
   onNotify,
   onDownloaded,
   onFindSimilar,
+  variant = 'dialog',
 }: PaperDetailDialogProps) {
   const dialogRef = useRef<HTMLDialogElement | null>(null);
+  const closeReader = () => {
+    if (variant === 'inline') {
+      onClose();
+    } else {
+      dialogRef.current?.close();
+    }
+  };
   const [layout, setLayout] = useState<DialogLayoutMode>(initialLayout);
   const [copiedKey, setCopiedKey] = useState<string | null>(null);
 
@@ -136,20 +147,16 @@ export function PaperDetailDialog({
   };
 
   return (
-    <dialog
-      ref={dialogRef}
-      {...({ closedby: 'any' } as Record<string, string>)}
-      aria-labelledby="paper-detail-title"
-      onClose={() => {
-        if (dialogRef.current) {
-          dialogRef.current.returnValue = '';
-        }
-        onClose();
-      }}
-      className="w-[96vw] max-w-[1440px] h-[92vh] max-h-[92vh] overflow-hidden"
+    <ReaderShell
+      variant={variant}
+      open={Boolean(paper)}
+      dialogRef={dialogRef}
+      labelledBy="paper-detail-title"
+      onDialogClose={onClose}
+      dialogClassName="w-[96vw] max-w-[1440px] h-[92vh] max-h-[92vh] overflow-hidden"
     >
       {paper && links && (
-        <div className="flex h-full flex-col bg-surface text-foreground">
+        <div className="@container flex h-full flex-col bg-surface text-foreground">
           {/* Header */}
           <div className="flex flex-wrap items-center justify-between gap-3 border-b border-border bg-background-subtle px-4 py-3 sm:px-5">
             <div className="min-w-0 flex-1">
@@ -169,7 +176,7 @@ export function PaperDetailDialog({
               </div>
               <h1
                 id="paper-detail-title"
-                className="mt-1 text-base sm:text-lg font-semibold leading-snug text-foreground line-clamp-2"
+                className="mt-1 font-serif text-base sm:text-lg font-semibold leading-snug text-foreground line-clamp-2"
               >
                 <MathText text={cleanTextWhitespace(paper.title)} />
               </h1>
@@ -258,10 +265,14 @@ export function PaperDetailDialog({
                 variant="outline"
                 size="icon"
                 autoFocus
-                onClick={() => dialogRef.current?.close()}
-                aria-label="Close paper details"
+                onClick={closeReader}
+                aria-label={variant === 'inline' ? 'Back to results' : 'Close paper details'}
               >
-                <IconX className="size-4" aria-hidden="true" />
+                {variant === 'inline' ? (
+                  <IconArrowLeft className="size-4" aria-hidden="true" />
+                ) : (
+                  <IconX className="size-4" aria-hidden="true" />
+                )}
               </Button>
             </div>
           </div>
@@ -270,7 +281,7 @@ export function PaperDetailDialog({
           <div
             className={cn(
               'flex-1 overflow-hidden p-3 sm:p-4 grid gap-4 min-h-0',
-              layout === 'split' && 'grid-cols-1 lg:grid-cols-[minmax(320px,430px)_1fr]',
+              layout === 'split' && 'grid-cols-1 @4xl:grid-cols-[minmax(320px,430px)_1fr]',
               layout === 'metadata' && 'grid-cols-1',
               layout === 'pdf' && 'grid-cols-1',
             )}
@@ -317,7 +328,7 @@ export function PaperDetailDialog({
                         type="button"
                         onClick={() => {
                           onSelectCategory(cat);
-                          dialogRef.current?.close();
+                          closeReader();
                         }}
                         className="rounded-full border border-border bg-background-subtle px-2.5 py-0.5 text-xs hover:border-primary hover:text-primary transition-colors cursor-pointer"
                       >
@@ -505,6 +516,6 @@ export function PaperDetailDialog({
           </div>
         </div>
       )}
-    </dialog>
+    </ReaderShell>
   );
 }

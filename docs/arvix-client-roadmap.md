@@ -308,6 +308,38 @@ Shared metadata and extracted text live once in SQLite; vectors are cleanly part
 
 ---
 
+### Track U — UI/UX Improvements *(cross-cutting; started on `feat/phase-5-semantic-discovery`)*
+*Goal: Resolve the findings of the UX review of the 3-panel workspace (`Sidebar` / center / `ContextPanel`). Items are grouped by priority; each item ships with unit tests.*
+
+**U-P0 — Structural**
+- **U1. Container-query layout & resizable right panel**: replace viewport breakpoints (`xl:`) in the center panel with container queries; collapse categories into a filter popover when narrow; make Panel 3 resizable, persisted, and overlay below a width threshold.
+- **U2. Single search + command palette**: one primary search (passage scope as a toggle); `Ctrl/⌘+K` becomes a command palette (jump to item/section/setting, run actions); `/` focuses search; right panel is for item context only.
+- **U3. Reader in the center panel**: open paper/document readers as a center-panel view with a back button instead of full-screen modals.
+- **U4. URL routing & persisted UI state**: deep-linkable routes (`/library/:catalogue?q=…`, `/paper/:id`, `/settings/:tab`, `/map`, `/compare`); back/refresh/bookmark safe; persist panel open/tab/width.
+- **U5. First-run setup**: empty-Library setup card (Kaggle link, path entry with live validation — exists, size, first-record preview) and a sidebar warning when the snapshot is missing.
+
+**U-P1 — Clarity & hierarchy**
+- **U6. Reduce Help entry points** to a contextual `?` per settings section plus one global entry.
+- **U7. Color roles**: one brand accent (purple) for primary/selected, pink as a minor highlight, a distinct red for danger.
+- **U8. Typography split**: mono only for IDs/paths/code/status; sans for navigation/buttons/titles; serif for paper titles and reading.
+- **U9. Library filter consolidation**: catalogues as sub-items of Library in the sidebar; secondary filters (DOI, journal, year, downloaded) in a "Filters" popover with active-count chips.
+- **U10. Semantic features discoverability**: Semantic Map / Compare show a "needs a model" state and a one-click path to Settings → Embeddings.
+- **U11. Visible bulk-queue tray** in the Library (drawer with count); remove the queue badge from Settings.
+- **U12. Visible toasts** for actions (saved, copied, download/indexing progress), keeping the polite live region for screen readers.
+
+**U-P2 — Polish**
+- **U13. Remove redundant chrome**: drop or slim the bottom status bar to real global state; remove decorative window dots and nav sub-descriptions (subject to the aesthetic decision below).
+- **U14. Contrast audit** in both themes (WCAG AA); minimum text size ≈12px; validate the light theme, which is not part of `verbose-couscous`.
+- **U15. Local font**: bundle JetBrains Mono (OFL) or use the system mono stack; remove the Google Fonts CDN link to honor local-first/offline.
+- **U16. Shortcut hygiene**: avoid shadowing browser shortcuts; document shortcuts in Help.
+- **U17. Path-entry assistance**: inline validation and server-side directory autocomplete for snapshot and personal folder paths.
+- **U18. Explicit context selection**: the context panel follows the open/selected item rather than implicit side effects.
+- **U19. Mobile pass**: backdrop and focus trap for Panel 3, tested layouts at phone widths.
+
+**Open decision**: keep the dev-terminal aesthetic as brand (mono, window dots, status bar) or use `verbose-couscous` only for palette with calmer chrome — affects U8 and U13.
+
+---
+
 ## 5. License Compliance Summary
 
 | Component | License | Policy |

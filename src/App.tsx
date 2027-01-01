@@ -1,11 +1,24 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import {
+  useCallback,
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+  type CSSProperties,
+} from 'react';
 import {
   IconAlertTriangle,
+  IconLayoutGrid,
+  IconLayoutSidebarRight,
+  IconLayoutSidebarRightCollapse,
+  IconList,
+  IconMenu2,
   IconSearch,
   IconX,
 } from '@tabler/icons-react';
 import type {
   ArxivPaper,
+  ArxivSettings,
   CatalogueFacet,
   CatalogueSummary,
   CategoryCount,
@@ -26,9 +39,11 @@ import {
   fetchCatalogueFacets,
   fetchCatalogues,
   fetchCategories,
+  fetchLibraryItem,
   fetchLibraryItems,
   fetchPaperById,
   fetchPapers,
+  fetchSemanticStatus,
   fetchStatus,
   triggerIndexRebuild,
 } from '@/lib/api';
@@ -39,7 +54,22 @@ import {
   subscribeToThemeStorage,
   type ThemePreference,
 } from '@/lib/theme';
-import { Header, type AppSection } from '@/components/Header';
+import { Sidebar, type AppSection } from '@/components/Sidebar';
+import { ArxivSetupCard } from '@/components/ArxivSetupCard';
+import { CommandPalette, type PaletteCommand } from '@/components/CommandPalette';
+import {
+  buildRoute,
+  parseRoute,
+  routeHistoryKey,
+  type OpenRef,
+  type RouteState,
+} from '@/lib/router';
+import { loadUiState, saveUiState } from '@/lib/ui-state';
+import {
+  ContextPanel,
+  type ContextFocusItem,
+  type ContextPanelTab,
+} from '@/components/ContextPanel';
 import { FilterBar, type ViewMode } from '@/components/FilterBar';
 import { CategorySidebar } from '@/components/CategorySidebar';
 import { PaperCard } from '@/components/PaperCard';
@@ -49,13 +79,15 @@ import {
   PaperDetailDialog,
   type DialogLayoutMode,
 } from '@/components/PaperDetailDialog';
-import {
-  CatalogueRail,
-  type ActiveCatalogue,
-} from '@/components/CatalogueRail';
+import { type ActiveCatalogue } from '@/components/CatalogueRail';
+import { BulkQueueTray } from '@/components/BulkQueueTray';
+import { ErrorBoundary } from '@/components/ErrorBoundary';
+import { ToastStack, type ToastItem } from '@/components/ToastStack';
+import { getCategoryLabel } from '@/lib/arxiv';
 import { LibraryItemCard } from '@/components/LibraryItemCard';
+import { LibraryItemTable } from '@/components/LibraryItemTable';
 import { DocumentReaderDialog } from '@/components/DocumentReaderDialog';
-import { SourcesPanel, type SourcesTab } from '@/components/SourcesPanel';
+import { SettingsPanel, type SettingsTab } from '@/components/SourcesPanel';
 import { SimilarItemsDialog } from '@/components/SimilarItemsDialog';
 import { SemanticMap } from '@/components/SemanticMap';
 import { ModelComparisonPanel } from '@/components/ModelComparisonPanel';
@@ -77,8 +109,21 @@ function loadSavedQueue(): ArxivPaper[] {
 }
 
 export function App() {
-  const [section, setSection] = useState<AppSection>('catalogue');
-  const [sourcesTab, setSourcesTab] = useState<SourcesTab>('personal');
+  const [initialRoute] = useState(() =>
+    parseRoute(window.location.pathname, window.location.search),
+  );
+  const [initialUi] = useState(() => loadUiState());
+  const initialIsArxiv = initialRoute.catalogue === 'arxiv';
+  const [section, setSection] = useState<AppSection>(initialRoute.section);
+  const [settingsTab, setSettingsTab] = useState<SettingsTab>(initialRoute.settingsTab);
+  const [mobileNavOpen, setMobileNavOpen] = useState(false);
+  const [paletteOpen, setPaletteOpen] = useState(false);
+  const [contextOpen, setContextOpen] = useState(initialUi.contextOpen);
+  const [contextTab, setContextTab] = useState<ContextPanelTab>(initialUi.contextTab);
+  const [contextWidth, setContextWidth] = useState(initialUi.contextWidth);
+  const [sidebarCollapsed, setSidebarCollapsed] = useState(initialUi.sidebarCollapsed);
+  const [helpTopic, setHelpTopic] = useState<SettingsTab>(initialRoute.settingsTab);
+  const [contextItem, setContextItem] = useState<ContextFocusItem | null>(null);
   const [theme, setTheme] = useState<ThemePreference>(() =>
     getStoredThemePreference(),
   );
@@ -88,14 +133,15 @@ export function App() {
 
   // Server status & categories
   const [status, setStatus] = useState<IndexStatus | null>(null);
+  const [semanticReady, setSemanticReady] = useState<boolean | undefined>(undefined);
   const [categories, setCategories] = useState<CategoryCount[]>([]);
   const prevModeRef = useRef<IndexStatus['mode'] | null>(null);
 
   // Query state
-  const [searchText, setSearchText] = useState('');
-  const [debouncedQuery, setDebouncedQuery] = useState('');
+  const [searchText, setSearchText] = useState(initialIsArxiv ? initialRoute.q : '');
+  const [debouncedQuery, setDebouncedQuery] = useState(initialIsArxiv ? initialRoute.q : '');
   const [field, setField] = useState<PaperSearchField>('all');
-  const [category, setCategory] = useState('');
+  const [category, setCategory] = useState(initialRoute.category);
   const [yearMonth, setYearMonth] = useState('');
   const [hasDoi, setHasDoi] = useState(false);
   const [hasJournal, setHasJournal] = useState(false);
@@ -104,7 +150,7 @@ export function App() {
   const [searchMode, setSearchMode] = useState<SearchMode>('keyword');
   const [page, setPage] = useState(1);
   const [pageSize, setPageSize] = useState(20);
-  const [viewMode, setViewMode] = useState<ViewMode>('cards');
+  const [viewMode, setViewMode] = useState<ViewMode>('table');
   const [queryNonce, setQueryNonce] = useState(0);
 
   // Results state
@@ -113,15 +159,17 @@ export function App() {
   const [error, setError] = useState<string | null>(null);
 
   // Multi-catalogue state
-  const [activeCatalogue, setActiveCatalogue] = useState<ActiveCatalogue>('arxiv');
+  const [activeCatalogue, setActiveCatalogue] = useState<ActiveCatalogue>(initialRoute.catalogue);
   const [catalogues, setCatalogues] = useState<CatalogueSummary[]>([]);
   const [unifiedFacets, setUnifiedFacets] = useState<CatalogueFacet[]>([]);
   const [unifiedFacet, setUnifiedFacet] = useState('');
   const [unifiedResults, setUnifiedResults] = useState<PaginatedLibraryResponse | null>(null);
   const [unifiedLoading, setUnifiedLoading] = useState(false);
   const [unifiedError, setUnifiedError] = useState<string | null>(null);
-  const [unifiedQueryText, setUnifiedQueryText] = useState('');
-  const [debouncedUnifiedQuery, setDebouncedUnifiedQuery] = useState('');
+  const [unifiedQueryText, setUnifiedQueryText] = useState(initialIsArxiv ? '' : initialRoute.q);
+  const [debouncedUnifiedQuery, setDebouncedUnifiedQuery] = useState(
+    initialIsArxiv ? '' : initialRoute.q,
+  );
   const [unifiedDownloadedOnly, setUnifiedDownloadedOnly] = useState(false);
   const [unifiedSort, setUnifiedSort] = useState<PaperSortOrder>('newest');
   const [unifiedSearchMode, setUnifiedSearchMode] = useState<SearchMode>('keyword');
@@ -159,12 +207,31 @@ export function App() {
     [selectedQueue],
   );
 
-  // Live polite announcements
+  // Live polite announcements + visible toasts (U12)
   const [announcement, setAnnouncement] = useState('');
-  const announce = useCallback((message: string) => {
+  const [toasts, setToasts] = useState<ToastItem[]>([]);
+  const toastIdRef = useRef(0);
+
+  const dismissToast = useCallback((id: number) => {
+    setToasts((prev) => prev.filter((t) => t.id !== id));
+  }, []);
+
+  const announceQuiet = useCallback((message: string) => {
     setAnnouncement('');
     window.setTimeout(() => setAnnouncement(message), 20);
   }, []);
+
+  const announce = useCallback(
+    (message: string) => {
+      announceQuiet(message);
+      const id = ++toastIdRef.current;
+      setToasts((prev) => [...prev.slice(-3), { id, message }]);
+      window.setTimeout(() => {
+        setToasts((prev) => prev.filter((t) => t.id !== id));
+      }, 3500);
+    },
+    [announceQuiet],
+  );
 
   // Theme sync
   useEffect(() => {
@@ -226,10 +293,27 @@ export function App() {
     void loadCatalogues();
   }, [loadCatalogues]);
 
+  // Check semantic readiness for sidebar Setup cues (U10)
+  const loadSemanticReady = useCallback(async () => {
+    try {
+      const s = await fetchSemanticStatus();
+      setSemanticReady(
+        Boolean(s.activeModelInstalled && (s.activeVectorStats?.activeVectors ?? 0) > 0),
+      );
+    } catch {
+      // ignore if semantic service unavailable
+    }
+  }, []);
+
+  useEffect(() => {
+    void loadSemanticReady();
+  }, [loadSemanticReady, section]);
+
   useEffect(() => {
     if (activeCatalogue === 'arxiv') return;
     const controller = new AbortController();
-    fetchCatalogueFacets(activeCatalogue, 30, controller.signal)
+    const limit = activeCatalogue === 'all' ? 100 : 40;
+    fetchCatalogueFacets(activeCatalogue, limit, controller.signal)
       .then(setUnifiedFacets)
       .catch(() => setUnifiedFacets([]));
     return () => controller.abort();
@@ -353,7 +437,7 @@ export function App() {
           data.total !== null
             ? `${data.total.toLocaleString('en-US')} papers found`
             : `${data.items.length} papers loaded`;
-        announce(`Catalogue updated: ${countLabel}.`);
+        announceQuiet(`Catalogue updated: ${countLabel}.`);
       })
       .catch((err) => {
         if (controller.signal.aborted) return;
@@ -375,8 +459,173 @@ export function App() {
     page,
     pageSize,
     queryNonce,
-    announce,
+    announceQuiet,
   ]);
+
+  // Global keyboard shortcuts: Ctrl/Cmd+K opens the command palette, "/" focuses library search,
+  // Escape closes the context panel / mobile nav (never while a modal dialog is open).
+  useEffect(() => {
+    const onKeyDown = (event: KeyboardEvent) => {
+      if ((event.ctrlKey || event.metaKey) && event.key.toLowerCase() === 'k') {
+        event.preventDefault();
+        setPaletteOpen(true);
+        return;
+      }
+      if (event.key === '/' && !event.ctrlKey && !event.metaKey && !event.altKey) {
+        const target = event.target as HTMLElement | null;
+        const tag = target?.tagName;
+        const typing =
+          tag === 'INPUT' ||
+          tag === 'TEXTAREA' ||
+          tag === 'SELECT' ||
+          target?.isContentEditable === true;
+        if (typing || document.querySelector('dialog[open]')) return;
+        const searchInput = document.querySelector<HTMLInputElement>(
+          '#main-content input[type="search"]',
+        );
+        if (searchInput) {
+          event.preventDefault();
+          searchInput.focus();
+        }
+        return;
+      }
+      if (event.key === 'Escape') {
+        if (document.querySelector('dialog[open]')) {
+          return;
+        }
+        if (mobileNavOpen) {
+          setMobileNavOpen(false);
+          return;
+        }
+        if (contextOpen) {
+          setContextOpen(false);
+        }
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [contextOpen, mobileNavOpen]);
+
+  // Persist panel state (open / tab / width / sidebar collapse)
+  useEffect(() => {
+    saveUiState({ contextOpen, contextTab, contextWidth, sidebarCollapsed });
+  }, [contextOpen, contextTab, contextWidth, sidebarCollapsed]);
+
+  // URL <-> state synchronisation (deep links, back/forward, refresh)
+  const readerRef: OpenRef | null = activePaper
+    ? { catalogueId: 'arxiv', itemId: activePaper.id }
+    : activeLibraryItem
+      ? { catalogueId: activeLibraryItem.catalogueId, itemId: activeLibraryItem.id }
+      : null;
+  const readerCatalogue = readerRef?.catalogueId ?? null;
+  const readerItemId = readerRef?.itemId ?? null;
+  const currentRoute = useMemo<RouteState>(
+    () => ({
+      section,
+      catalogue: activeCatalogue,
+      settingsTab,
+      q: activeCatalogue === 'arxiv' ? searchText : unifiedQueryText,
+      category,
+      open:
+        readerCatalogue && readerItemId
+          ? { catalogueId: readerCatalogue, itemId: readerItemId }
+          : null,
+    }),
+    [
+      section,
+      activeCatalogue,
+      settingsTab,
+      searchText,
+      unifiedQueryText,
+      category,
+      readerCatalogue,
+      readerItemId,
+    ],
+  );
+  const lastHistoryKeyRef = useRef<string | null>(null);
+  const replaceNextRef = useRef(true);
+
+  useEffect(() => {
+    const target = buildRoute(currentRoute);
+    const key = routeHistoryKey(currentRoute);
+    const current = window.location.pathname + window.location.search;
+    if (target === current) {
+      lastHistoryKeyRef.current = key;
+      replaceNextRef.current = false;
+      return;
+    }
+    const replace = replaceNextRef.current || key === lastHistoryKeyRef.current;
+    replaceNextRef.current = false;
+    lastHistoryKeyRef.current = key;
+    if (replace) {
+      window.history.replaceState(null, '', target);
+    } else {
+      window.history.pushState(null, '', target);
+    }
+  }, [currentRoute]);
+
+  const openFromRef = useCallback(
+    async (ref: OpenRef) => {
+      try {
+        if (ref.catalogueId === 'arxiv') {
+          const paper = await fetchPaperById(ref.itemId);
+          setContextItem({ kind: 'paper', paper });
+          setActiveLibraryItem(null);
+          setDialogLayout('split');
+          setDialogInitialPage(undefined);
+          setDialogInitialVersion(undefined);
+          setDialogHighlightQuery(undefined);
+          setActivePaper(paper);
+          return;
+        }
+        const item = await fetchLibraryItem(ref.catalogueId, ref.itemId);
+        setContextItem({ kind: 'library', item });
+        setActivePaper(null);
+        setDocInitialSection(1);
+        setDocHighlightQuery(undefined);
+        setActiveLibraryItem(item);
+      } catch {
+        announce(`Could not open ${ref.catalogueId}:${ref.itemId}`);
+      }
+    },
+    [announce],
+  );
+
+  // Restore a reader from a deep link on first load
+  useEffect(() => {
+    if (initialRoute.open) {
+      void openFromRef(initialRoute.open);
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
+
+  useEffect(() => {
+    const onPopState = () => {
+      const next = parseRoute(window.location.pathname, window.location.search);
+      replaceNextRef.current = true;
+      setSection(next.section);
+      setActiveCatalogue(next.catalogue);
+      setSettingsTab(next.settingsTab);
+      setHelpTopic(next.settingsTab);
+      setCategory(next.category);
+      setPage(1);
+      if (next.catalogue === 'arxiv') {
+        setSearchText(next.q);
+        setDebouncedQuery(next.q);
+      } else {
+        setUnifiedQueryText(next.q);
+        setDebouncedUnifiedQuery(next.q);
+      }
+      if (next.open) {
+        void openFromRef(next.open);
+      } else {
+        setActivePaper(null);
+        setActiveLibraryItem(null);
+      }
+    };
+    window.addEventListener('popstate', onPopState);
+    return () => window.removeEventListener('popstate', onPopState);
+  }, [openFromRef]);
 
   // Document title reflects current section/paper
   useEffect(() => {
@@ -384,8 +633,8 @@ export function App() {
       document.title = `${activePaper.id} | Talamasca Library`;
     } else if (activeLibraryItem) {
       document.title = `${activeLibraryItem.title} | Talamasca Library`;
-    } else if (section === 'bulk') {
-      document.title = 'Sources & Bulk | Talamasca Library';
+    } else if (section === 'settings') {
+      document.title = 'Settings | Talamasca Library';
     } else if (section === 'map') {
       document.title = 'Semantic Map | Talamasca Library';
     } else if (section === 'compare') {
@@ -411,6 +660,8 @@ export function App() {
 
   const handleInspect = useCallback(
     (paper: ArxivPaper, initialLayout: DialogLayoutMode = 'split') => {
+      setContextItem({ kind: 'paper', paper });
+      setActiveLibraryItem(null);
       setDialogLayout(initialLayout);
       setDialogInitialPage(undefined);
       setDialogInitialVersion(undefined);
@@ -422,6 +673,8 @@ export function App() {
 
   const handleInspectPassage = useCallback(
     (paper: ArxivPaper, passage: PassageMatch) => {
+      setContextItem({ kind: 'paper', paper });
+      setActiveLibraryItem(null);
       setDialogLayout('split');
       setDialogInitialPage(passage.pageNum);
       setDialogInitialVersion(passage.version);
@@ -437,12 +690,67 @@ export function App() {
     setSection('catalogue');
   }, []);
 
-  const openEmbeddingsSettings = useCallback(() => {
-    setSourcesTab('embeddings');
-    setSection('bulk');
+  const closeReader = useCallback(() => {
+    setActivePaper(null);
+    setActiveLibraryItem(null);
+    setDialogInitialPage(undefined);
+    setDialogInitialVersion(undefined);
+    setDialogHighlightQuery(undefined);
   }, []);
 
+  const navigateToSection = useCallback(
+    (next: AppSection) => {
+      closeReader();
+      setSection(next);
+    },
+    [closeReader],
+  );
+
+  const navigateToCatalogue = useCallback(
+    (next: ActiveCatalogue) => {
+      closeReader();
+      setActiveCatalogue(next);
+      setUnifiedFacet('');
+      setUnifiedPage(1);
+      setSection('catalogue');
+    },
+    [closeReader],
+  );
+
+  const openSettingsTab = useCallback(
+    (tab: SettingsTab) => {
+      closeReader();
+      setSettingsTab(tab);
+      setHelpTopic(tab);
+      setSection('settings');
+    },
+    [closeReader],
+  );
+
+  const openEmbeddingsSettings = useCallback(() => {
+    openSettingsTab('embeddings');
+  }, [openSettingsTab]);
+
+  const handleOpenHelp = useCallback((topic: SettingsTab) => {
+    setHelpTopic(topic);
+    setContextTab('help');
+    setContextOpen(true);
+  }, []);
+
+  const handleArxivSettingsChanged = useCallback(
+    (updated: ArxivSettings) => {
+      setStatus(updated.indexStatus);
+      prevModeRef.current = updated.indexStatus.mode;
+      void loadCategories();
+      void loadCatalogues();
+      setQueryNonce((n) => n + 1);
+      setUnifiedNonce((n) => n + 1);
+    },
+    [loadCategories, loadCatalogues],
+  );
+
   const handleFindSimilarPaper = useCallback((paper: ArxivPaper) => {
+    setContextItem({ kind: 'paper', paper });
     setSimilarSource({
       catalogueId: 'arxiv',
       itemId: paper.id,
@@ -451,6 +759,7 @@ export function App() {
   }, []);
 
   const handleFindSimilarItem = useCallback((item: LibraryItem) => {
+    setContextItem({ kind: 'library', item });
     setSimilarSource({
       catalogueId: item.catalogueId,
       itemId: item.id,
@@ -459,23 +768,58 @@ export function App() {
   }, []);
 
   const handleOpenLibraryItem = useCallback(
-    async (item: LibraryItem, pageNum?: number) => {
+    async (item: LibraryItem, pageNum?: number, highlightQuery?: string) => {
       if (item.catalogueId === 'arxiv') {
         const embeddedPaper = item.metadata?.paper as ArxivPaper | undefined;
         const paper = embeddedPaper ?? (await fetchPaperById(item.id).catch(() => null));
         if (paper) {
+          setContextItem({ kind: 'paper', paper });
+          setActiveLibraryItem(null);
           setDialogLayout('split');
           setDialogInitialPage(pageNum);
           setDialogInitialVersion(undefined);
+          setDialogHighlightQuery(highlightQuery);
           setActivePaper(paper);
           return;
         }
       }
+      setContextItem({ kind: 'library', item });
+      setActivePaper(null);
       setDocInitialSection(pageNum ?? 1);
-      setDocHighlightQuery(undefined);
+      setDocHighlightQuery(highlightQuery);
       setActiveLibraryItem(item);
     },
     [],
+  );
+
+  const handleInspectContextPassage = useCallback(
+    async (passage: PassageMatch, q: string) => {
+      if (passage.catalogueId === 'arxiv') {
+        const paper = await fetchPaperById(passage.itemId).catch(() => null);
+        if (paper) {
+          setContextItem({ kind: 'paper', paper });
+          setActiveLibraryItem(null);
+          setDialogLayout('split');
+          setDialogInitialPage(passage.pageNum);
+          setDialogInitialVersion(passage.version);
+          setDialogHighlightQuery(q || passage.matchedTerms.join(' ') || undefined);
+          setActivePaper(paper);
+          return;
+        }
+      }
+      const res = await fetchLibraryItems({
+        q: passage.itemId,
+        sources: [passage.catalogueId],
+        pageSize: 5,
+      }).catch(() => null);
+      const match = res?.items.find((it) => it.id === passage.itemId);
+      if (match) {
+        await handleOpenLibraryItem(match, passage.pageNum, q || passage.matchedTerms.join(' '));
+      } else {
+        announce(`Could not open ${passage.catalogueId}:${passage.itemId}`);
+      }
+    },
+    [announce, handleOpenLibraryItem],
   );
 
   const handleClearAll = () => {
@@ -506,65 +850,233 @@ export function App() {
     searchText || category || yearMonth || hasDoi || hasJournal || downloadedOnly,
   );
 
+  const sectionLabel =
+    section === 'catalogue'
+      ? 'Library'
+      : section === 'map'
+        ? 'Semantic Map'
+        : section === 'compare'
+          ? 'Compare'
+          : 'Settings';
+
+  const snapshotMissing = Boolean(status?.error && /not found/i.test(status.error));
+  const readerOpen = Boolean(activePaper || activeLibraryItem);
+
+  const readerNode = activePaper ? (
+    <PaperDetailDialog
+      variant="inline"
+      paper={activePaper}
+      initialLayout={dialogLayout}
+      initialPage={dialogInitialPage}
+      initialVersion={dialogInitialVersion}
+      highlightQuery={dialogHighlightQuery}
+      isSelected={selectedIds.has(activePaper.id)}
+      onToggleSelect={toggleSelectPaper}
+      onSelectCategory={handleSelectCategory}
+      onClose={() => {
+        setActivePaper(null);
+        setDialogInitialPage(undefined);
+        setDialogInitialVersion(undefined);
+        setDialogHighlightQuery(undefined);
+      }}
+      onNotify={announce}
+      onDownloaded={() => {
+        if (downloadedOnly) {
+          setQueryNonce((n) => n + 1);
+        }
+        void loadCatalogues();
+        setUnifiedNonce((n) => n + 1);
+      }}
+      onFindSimilar={handleFindSimilarPaper}
+    />
+  ) : activeLibraryItem ? (
+    <DocumentReaderDialog
+      variant="inline"
+      item={activeLibraryItem}
+      initialSection={docInitialSection}
+      highlightQuery={docHighlightQuery}
+      onClose={() => setActiveLibraryItem(null)}
+      onNotify={announce}
+      onDownloaded={(updated) => {
+        setActiveLibraryItem((prev) =>
+          prev && prev.canonicalId === updated.canonicalId ? updated : prev,
+        );
+        void loadCatalogues();
+        setUnifiedNonce((n) => n + 1);
+      }}
+      onFindSimilar={handleFindSimilarItem}
+    />
+  ) : null;
+
+  const paletteCommands: PaletteCommand[] = [
+    { id: 'go-library', label: 'Go to Library', keywords: 'browse catalogue papers books', run: () => navigateToSection('catalogue') },
+    { id: 'go-map', label: 'Go to Semantic Map', keywords: 'umap embeddings visualize', run: () => navigateToSection('map') },
+    { id: 'go-compare', label: 'Go to Compare', keywords: 'models comparison', run: () => navigateToSection('compare') },
+    { id: 'go-settings', label: 'Go to Settings', keywords: 'preferences configure', run: () => navigateToSection('settings') },
+    { id: 'cat-all', label: 'Library: All catalogues', run: () => navigateToCatalogue('all') },
+    { id: 'cat-arxiv', label: 'Library: arXiv', run: () => navigateToCatalogue('arxiv') },
+    { id: 'cat-gutenberg', label: 'Library: Project Gutenberg', keywords: 'books', run: () => navigateToCatalogue('gutenberg') },
+    { id: 'cat-personal', label: 'Library: Personal', keywords: 'notes folders', run: () => navigateToCatalogue('personal') },
+    { id: 'set-arxiv', label: 'Settings: arXiv & Bulk (GCS)', hint: 'JSON snapshot path, Kaggle link, gsutil commands', keywords: 'metadata json kaggle gsutil download queue bulk', run: () => openSettingsTab('arxiv') },
+    { id: 'set-gutenberg', label: 'Settings: Project Gutenberg', run: () => openSettingsTab('gutenberg') },
+    { id: 'set-personal', label: 'Settings: Personal folders', run: () => openSettingsTab('personal') },
+    { id: 'set-embeddings', label: 'Settings: Embeddings', keywords: 'models semantic onnx', run: () => openSettingsTab('embeddings') },
+    { id: 'help', label: 'Open Settings Help', run: () => handleOpenHelp(section === 'settings' ? settingsTab : 'arxiv') },
+    { id: 'toggle-panel', label: contextOpen ? 'Close context panel' : 'Open context panel', run: () => setContextOpen((v) => !v) },
+    { id: 'reindex', label: 'Re-index arXiv snapshot', keywords: 'rebuild sqlite', run: () => void handleRebuildIndex() },
+    { id: 'theme-system', label: 'Theme: System', run: () => handleThemeChange('system') },
+    { id: 'theme-light', label: 'Theme: Light', run: () => handleThemeChange('light') },
+    { id: 'theme-dark', label: 'Theme: Dark', run: () => handleThemeChange('dark') },
+  ];
+
   return (
-    <div className="min-h-screen bg-background text-foreground flex flex-col">
-      <Header
-        activeSection={section}
-        onSelectSection={setSection}
-        selectedCount={selectedQueue.length}
-        status={status}
-        theme={theme}
-        systemScheme={systemScheme}
-        onChangeTheme={handleThemeChange}
-        onRebuildIndex={() => void handleRebuildIndex()}
-      />
-
-      <main
-        id="main-content"
-        className="mx-auto w-full max-w-[1440px] flex-1 px-4 py-5 sm:px-6"
+    <div className="workspace-shell bg-background text-foreground">
+      <div
+        className={
+          contextOpen ? 'workspace-grid has-context-panel' : 'workspace-grid'
+        }
+        style={
+          {
+            '--sidebar-width': sidebarCollapsed ? '64px' : '244px',
+            '--context-width': `${contextWidth}px`,
+          } as CSSProperties
+        }
       >
-        <h1 className="visually-hidden">
-          {section === 'catalogue'
-            ? 'Talamasca Library'
-            : section === 'map'
-              ? 'Cross-Catalogue Semantic Map'
-              : section === 'compare'
-                ? 'Embedding Model Comparison'
-                : 'Sources and Bulk Access'}
-        </h1>
+        {/* Panel 1: Left Navigation Sidebar */}
+        <Sidebar
+          activeSection={section}
+          onSelectSection={navigateToSection}
+          catalogues={catalogues}
+          activeCatalogue={activeCatalogue}
+          onSelectCatalogue={navigateToCatalogue}
+          semanticReady={semanticReady}
+          status={status}
+          theme={theme}
+          systemScheme={systemScheme}
+          onChangeTheme={handleThemeChange}
+          onRebuildIndex={() => void handleRebuildIndex()}
+          onOpenCommandPalette={() => setPaletteOpen(true)}
+          onOpenSettingsHelp={() => handleOpenHelp(section === 'settings' ? settingsTab : 'arxiv')}
+          onSetupArxiv={() => openSettingsTab('arxiv')}
+          collapsed={sidebarCollapsed}
+          onToggleCollapse={() => setSidebarCollapsed((v) => !v)}
+          mobileOpen={mobileNavOpen}
+          onCloseMobile={() => setMobileNavOpen(false)}
+        />
 
-        {section === 'catalogue' && (
-          <CatalogueRail
-            catalogues={catalogues}
-            activeCatalogue={activeCatalogue}
-            onSelectCatalogue={(next) => {
-              setActiveCatalogue(next);
-              setUnifiedFacet('');
-              setUnifiedPage(1);
-            }}
-          />
-        )}
-
-        {status?.mode === 'indexing' && activeCatalogue === 'arxiv' && (
-          <div className="mb-4 rounded-xl border border-info/30 bg-info-soft p-3 text-xs text-info flex flex-wrap items-center justify-between gap-2">
-            <span>
-              Building local SQLite FTS5 index from{' '}
-              <code className="font-mono">{status.filePath}</code> for instant full-text search across all records. You can browse immediately while indexing runs.
-            </span>
-            <span className="font-mono font-semibold">
-              {status.progressPercent}% ({status.indexedCount.toLocaleString('en-US')})
-            </span>
-            <div className="w-full h-1.5 rounded-full bg-surface overflow-hidden">
-              <div
-                className="h-full bg-info transition-all duration-300"
-                style={{ width: `${status.progressPercent}%` }}
-              />
+        {/* Panel 2: Center Main Workspace */}
+        <div className="flex min-w-0 min-h-0 flex-col bg-background">
+          <header className="flex items-center justify-between gap-2 border-b border-border bg-surface px-3 py-2 sm:px-4 shrink-0">
+            <div className="flex items-center gap-2 min-w-0">
+              <button
+                type="button"
+                onClick={() => setMobileNavOpen(true)}
+                aria-label="Open navigation menu"
+                aria-expanded={mobileNavOpen}
+                className="inline-flex size-8 items-center justify-center rounded-md border border-border bg-background-subtle text-foreground hover:border-primary lg:hidden cursor-pointer shrink-0"
+              >
+                <IconMenu2 className="size-4" aria-hidden="true" />
+              </button>
+              <span className="text-sm font-semibold text-foreground truncate">
+                {sectionLabel}
+                {section === 'catalogue' && (
+                  <span className="ml-1.5 font-normal text-muted-foreground hidden sm:inline">
+                    / {activeCatalogue}
+                  </span>
+                )}
+              </span>
             </div>
-          </div>
-        )}
 
-        {section === 'catalogue' && activeCatalogue === 'arxiv' ? (
-          <div className="grid gap-5 lg:grid-cols-[260px_1fr]">
+            <div className="flex items-center gap-1.5 shrink-0">
+              <Button
+                size="sm"
+                variant={contextOpen ? 'soft' : 'outline'}
+                aria-expanded={contextOpen}
+                aria-controls="context-panel"
+                onClick={() => setContextOpen((v) => !v)}
+              >
+                {contextOpen ? (
+                  <IconLayoutSidebarRightCollapse className="size-4" aria-hidden="true" />
+                ) : (
+                  <IconLayoutSidebarRight className="size-4" aria-hidden="true" />
+                )}
+                <span className="hidden sm:inline">
+                  {contextOpen ? 'Close panel' : 'Context'}
+                </span>
+              </Button>
+            </div>
+          </header>
+
+          <main
+            id="main-content"
+            className="panel-scroll workspace-main-container flex-1 min-h-0 min-w-0 px-4 py-4 sm:px-5"
+          >
+            <h1 className="visually-hidden">
+              {section === 'catalogue'
+                ? 'Talamasca Library'
+                : section === 'map'
+                  ? 'Cross-Catalogue Semantic Map'
+                  : section === 'compare'
+                    ? 'Embedding Model Comparison'
+                    : 'Settings'}
+            </h1>
+
+            {readerOpen && (
+              <div className="h-full">
+                <ErrorBoundary
+                  resetKey={readerRef ? `${readerRef.catalogueId}:${readerRef.itemId}` : null}
+                  onBack={() => {
+                    setActivePaper(null);
+                    setActiveLibraryItem(null);
+                  }}
+                >
+                  {readerNode}
+                </ErrorBoundary>
+              </div>
+            )}
+
+            <div hidden={readerOpen} className="space-y-4">
+            {section === 'catalogue' && selectedQueue.length > 0 && (
+              <BulkQueueTray
+                papers={selectedQueue}
+                onInspect={(paper) => handleInspect(paper, 'split')}
+                onRemove={(id) => {
+                  setSelectedQueue((prev) => prev.filter((p) => p.id !== id));
+                  announce(`Removed ${id} from bulk queue`);
+                }}
+                onClear={() => {
+                  setSelectedQueue([]);
+                  announce('Cleared bulk download queue');
+                }}
+                onOpenGcsSettings={() => openSettingsTab('arxiv')}
+              />
+            )}
+
+            {status?.mode === 'indexing' && activeCatalogue === 'arxiv' && (
+              <div className="mb-4 rounded-md border border-primary/40 bg-info-soft p-3 text-xs text-info flex flex-wrap items-center justify-between gap-2">
+                <span>
+                  Building local SQLite FTS5 index from{' '}
+                  <code className="font-mono">{status.filePath}</code> for instant full-text search across all records. You can browse immediately while indexing runs.
+                </span>
+                <span className="font-mono font-semibold">
+                  {status.progressPercent}% ({status.indexedCount.toLocaleString('en-US')})
+                </span>
+                <div className="w-full h-1.5 rounded-full bg-surface overflow-hidden">
+                  <div
+                    className="h-full bg-primary transition-all duration-300"
+                    style={{ width: `${status.progressPercent}%` }}
+                  />
+                </div>
+              </div>
+            )}
+
+            {section === 'catalogue' && activeCatalogue === 'arxiv' && snapshotMissing ? (
+              <ArxivSetupCard
+                onSaved={handleArxivSettingsChanged}
+                onNotify={announce}
+              />
+            ) : section === 'catalogue' && activeCatalogue === 'arxiv' ? (
+              <div className="grid gap-4 @4xl:grid-cols-[236px_1fr]">
             <CategorySidebar
               categories={categories}
               selectedCategory={category}
@@ -627,10 +1139,7 @@ export function App() {
                   <Button
                     size="sm"
                     variant="outline"
-                    onClick={() => {
-                      setSourcesTab('embeddings');
-                      setSection('bulk');
-                    }}
+                    onClick={() => openSettingsTab('embeddings')}
                   >
                     Configure Embeddings
                   </Button>
@@ -713,7 +1222,7 @@ export function App() {
 
                   {viewMode === 'cards' ? (
                     <div
-                      className={loading ? 'opacity-65 transition-opacity grid gap-4 xl:grid-cols-2' : 'grid gap-4 xl:grid-cols-2'}
+                      className={loading ? 'opacity-65 transition-opacity grid gap-4 @3xl:grid-cols-2' : 'grid gap-4 @3xl:grid-cols-2'}
                     >
                       {results.items.map((paper) => (
                         <PaperCard
@@ -765,19 +1274,19 @@ export function App() {
             </div>
           </div>
         ) : section === 'catalogue' ? (
-          <div className="grid gap-5 lg:grid-cols-[240px_1fr]">
+          <div className="grid gap-4 @4xl:grid-cols-[224px_1fr]">
             <aside
-              aria-label="Catalogue facets"
-              className="rounded-xl border border-border bg-surface p-3 shadow-xs lg:sticky lg:top-20 lg:self-start space-y-2"
+              aria-label="Catalogue categories"
+              className="rounded-md border border-border bg-surface p-3 @4xl:sticky @4xl:top-4 @4xl:self-start space-y-2"
             >
-              <h2 className="text-sm font-semibold text-foreground border-b border-border pb-2">
+              <h2 className="text-sm font-normal text-foreground border-b border-border pb-2">
                 {activeCatalogue === 'gutenberg'
                   ? 'Bookshelves'
                   : activeCatalogue === 'personal'
                     ? 'Formats'
-                    : 'Facets'}
+                    : 'Categories'}
               </h2>
-              <div className="space-y-1 max-h-[60vh] overflow-y-auto">
+              <div className="space-y-1 max-h-[65vh] overflow-y-auto pr-1">
                 <button
                   type="button"
                   onClick={() => {
@@ -786,13 +1295,18 @@ export function App() {
                   }}
                   className={
                     !unifiedFacet
-                      ? 'flex w-full items-center justify-between rounded-md bg-primary-soft px-2.5 py-1.5 text-xs font-semibold text-primary cursor-pointer'
-                      : 'flex w-full items-center justify-between rounded-md px-2.5 py-1.5 text-xs text-foreground hover:bg-surface-hover cursor-pointer'
+                      ? 'flex w-full items-center justify-between rounded-md bg-primary-soft px-2.5 py-1.5 text-left text-xs font-normal text-primary cursor-pointer min-h-8'
+                      : 'flex w-full items-center justify-between rounded-md px-2.5 py-1.5 text-left text-xs font-normal text-foreground hover:bg-surface-hover cursor-pointer min-h-8'
                   }
                 >
                   <span>All</span>
                 </button>
-                {unifiedFacets.map((f) => (
+                {unifiedFacets.map((f) => {
+                  const fullLabel =
+                    getCategoryLabel(f.value) !== f.value
+                      ? getCategoryLabel(f.value)
+                      : f.label;
+                  return (
                   <button
                     key={f.value}
                     type="button"
@@ -800,20 +1314,22 @@ export function App() {
                       setUnifiedFacet(unifiedFacet === f.value ? '' : f.value);
                       setUnifiedPage(1);
                     }}
+                    title={fullLabel !== f.value ? `${fullLabel} (${f.value})` : fullLabel}
                     className={
                       unifiedFacet === f.value
-                        ? 'flex w-full items-center justify-between gap-2 rounded-md bg-primary-soft px-2.5 py-1.5 text-left text-xs font-semibold text-primary cursor-pointer'
-                        : 'flex w-full items-center justify-between gap-2 rounded-md px-2.5 py-1.5 text-left text-xs text-foreground hover:bg-surface-hover cursor-pointer'
+                        ? 'flex w-full items-center justify-between gap-2 rounded-md bg-primary-soft px-2.5 py-1.5 text-left text-xs font-normal text-primary cursor-pointer min-h-8'
+                        : 'flex w-full items-center justify-between gap-2 rounded-md px-2.5 py-1.5 text-left text-xs font-normal text-foreground hover:bg-surface-hover cursor-pointer min-h-8'
                     }
                   >
-                    <span className="truncate">{f.label}</span>
+                    <span className="truncate font-normal">{fullLabel}</span>
                     {f.count !== null && (
-                      <span className="font-mono text-[11px] text-muted-foreground">
+                      <span className="shrink-0 font-mono text-[11px] font-normal text-muted-foreground">
                         {f.count.toLocaleString('en-US')}
                       </span>
                     )}
                   </button>
-                ))}
+                  );
+                })}
               </div>
             </aside>
 
@@ -900,13 +1416,40 @@ export function App() {
                     />
                     <span>Local only</span>
                   </label>
-                  <Button
-                    size="sm"
-                    variant="outline"
-                    onClick={() => setSection('bulk')}
+                  <div
+                    role="group"
+                    aria-label="Library result view mode"
+                    className="inline-flex items-center rounded-md border border-border bg-background-subtle p-0.5"
                   >
-                    Manage sources
-                  </Button>
+                    <button
+                      type="button"
+                      onClick={() => setViewMode('cards')}
+                      aria-pressed={viewMode === 'cards'}
+                      aria-label="Card view"
+                      className={
+                        viewMode === 'cards'
+                          ? 'inline-flex items-center gap-1 rounded bg-surface px-2 py-1 text-xs font-medium text-foreground cursor-pointer min-h-7'
+                          : 'inline-flex items-center gap-1 rounded px-2 py-1 text-xs font-medium text-muted-foreground hover:text-foreground cursor-pointer min-h-7'
+                      }
+                    >
+                      <IconLayoutGrid className="size-3.5" aria-hidden="true" />
+                      <span>Cards</span>
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setViewMode('table')}
+                      aria-pressed={viewMode === 'table'}
+                      aria-label="Table view"
+                      className={
+                        viewMode === 'table'
+                          ? 'inline-flex items-center gap-1 rounded bg-surface px-2 py-1 text-xs font-medium text-foreground cursor-pointer min-h-7'
+                          : 'inline-flex items-center gap-1 rounded px-2 py-1 text-xs font-medium text-muted-foreground hover:text-foreground cursor-pointer min-h-7'
+                      }
+                    >
+                      <IconList className="size-3.5" aria-hidden="true" />
+                      <span>Table</span>
+                    </button>
+                  </div>
                 </div>
                 {(parsedUnifiedQuery.tokens.length > 0 || unifiedFacet) && (
                   <div
@@ -953,10 +1496,7 @@ export function App() {
                   <Button
                     size="sm"
                     variant="outline"
-                    onClick={() => {
-                      setSourcesTab('embeddings');
-                      setSection('bulk');
-                    }}
+                    onClick={() => openSettingsTab('embeddings')}
                   >
                     Configure Embeddings
                   </Button>
@@ -979,13 +1519,13 @@ export function App() {
                   </h2>
                   <p className="text-sm text-muted-foreground max-w-md mx-auto">
                     {activeCatalogue === 'gutenberg'
-                      ? 'Sync the Project Gutenberg catalog in Sources & Bulk to browse public-domain books.'
+                      ? 'Sync the Project Gutenberg catalog in Settings to browse public-domain books.'
                       : activeCatalogue === 'personal'
-                        ? 'Add a local folder in Sources & Bulk to index your PDF, EPUB, Markdown, and TXT files.'
-                        : 'Try adjusting your query or adding more catalogues in Sources & Bulk.'}
+                        ? 'Add a local folder in Settings to index your PDF, EPUB, Markdown, and TXT files.'
+                        : 'Try adjusting your query or adding more catalogues in Settings.'}
                   </p>
-                  <Button size="sm" onClick={() => setSection('bulk')}>
-                    Open Sources &amp; Bulk
+                  <Button size="sm" onClick={() => setSection('settings')}>
+                    Open Settings
                   </Button>
                 </div>
               )}
@@ -1005,28 +1545,27 @@ export function App() {
                       setUnifiedPage(1);
                     }}
                   />
-                  <div className={unifiedLoading ? 'opacity-65 grid gap-4 xl:grid-cols-2' : 'grid gap-4 xl:grid-cols-2'}>
-                    {unifiedResults.items.map((item) => (
-                      <LibraryItemCard
-                        key={item.canonicalId}
-                        item={item}
-                        passages={unifiedResults.matchedPassages?.[item.canonicalId]}
-                        onOpen={(selected) => {
-                          if (selected.catalogueId === 'arxiv' && selected.metadata?.paper) {
-                            handleInspect(selected.metadata.paper as ArxivPaper, 'split');
-                          } else {
-                            setDocInitialSection(1);
-                            setDocHighlightQuery(debouncedUnifiedQuery.trim() || undefined);
-                            setActiveLibraryItem(selected);
-                          }
-                        }}
+                  {viewMode === 'table' ? (
+                    <div className={unifiedLoading ? 'opacity-65 transition-opacity' : ''}>
+                      <LibraryItemTable
+                        items={unifiedResults.items}
+                        matchedPassages={unifiedResults.matchedPassages}
+                        onOpen={(selected) =>
+                          void handleOpenLibraryItem(
+                            selected,
+                            1,
+                            debouncedUnifiedQuery.trim() || undefined,
+                          )
+                        }
                         onInspectPassage={(selected, passage) => {
                           if (selected.catalogueId === 'arxiv' && selected.metadata?.paper) {
                             handleInspectPassage(selected.metadata.paper as ArxivPaper, passage);
                           } else {
-                            setDocInitialSection(passage.pageNum);
-                            setDocHighlightQuery(debouncedUnifiedQuery.trim() || passage.matchedTerms.join(' '));
-                            setActiveLibraryItem(selected);
+                            void handleOpenLibraryItem(
+                              selected,
+                              passage.pageNum,
+                              debouncedUnifiedQuery.trim() || passage.matchedTerms.join(' '),
+                            );
                           }
                         }}
                         onFindSimilar={handleFindSimilarItem}
@@ -1035,8 +1574,41 @@ export function App() {
                           setUnifiedPage(1);
                         }}
                       />
-                    ))}
-                  </div>
+                    </div>
+                  ) : (
+                    <div className={unifiedLoading ? 'opacity-65 grid gap-4 @3xl:grid-cols-2' : 'grid gap-4 @3xl:grid-cols-2'}>
+                      {unifiedResults.items.map((item) => (
+                        <LibraryItemCard
+                          key={item.canonicalId}
+                          item={item}
+                          passages={unifiedResults.matchedPassages?.[item.canonicalId]}
+                          onOpen={(selected) =>
+                            void handleOpenLibraryItem(
+                              selected,
+                              1,
+                              debouncedUnifiedQuery.trim() || undefined,
+                            )
+                          }
+                          onInspectPassage={(selected, passage) => {
+                            if (selected.catalogueId === 'arxiv' && selected.metadata?.paper) {
+                              handleInspectPassage(selected.metadata.paper as ArxivPaper, passage);
+                            } else {
+                              void handleOpenLibraryItem(
+                                selected,
+                                passage.pageNum,
+                                debouncedUnifiedQuery.trim() || passage.matchedTerms.join(' '),
+                              );
+                            }
+                          }}
+                          onFindSimilar={handleFindSimilarItem}
+                          onSelectTag={(tag) => {
+                            setUnifiedFacet(tag);
+                            setUnifiedPage(1);
+                          }}
+                        />
+                      ))}
+                    </div>
+                  )}
                 </>
               )}
             </div>
@@ -1054,11 +1626,14 @@ export function App() {
             onConfigureEmbeddings={openEmbeddingsSettings}
           />
         ) : (
-          <SourcesPanel
+          <SettingsPanel
             catalogues={catalogues}
             selectedPapers={selectedQueue}
-            activeTab={sourcesTab}
-            onTabChange={setSourcesTab}
+            activeTab={settingsTab}
+            onTabChange={(next) => {
+              setSettingsTab(next);
+              setHelpTopic(next);
+            }}
             onRemovePaper={(id) => {
               setSelectedQueue((prev) => prev.filter((p) => p.id !== id));
               announce(`Removed ${id} from bulk queue`);
@@ -1071,55 +1646,70 @@ export function App() {
               void loadCatalogues();
               setUnifiedNonce((n) => n + 1);
             }}
+            onArxivSettingsChanged={handleArxivSettingsChanged}
+            onRebuildIndex={() => void handleRebuildIndex()}
+            onOpenHelp={handleOpenHelp}
             onNotify={announce}
           />
         )}
-      </main>
+            </div>
+          </main>
+        </div>
 
-      <footer className="border-t border-border bg-surface py-4 text-center text-xs text-muted-foreground">
-        <strong>Talamasca Library</strong> — Local multi-catalogue research client (arXiv, Project Gutenberg &amp; Personal Library)
-      </footer>
-
-      <DocumentReaderDialog
-        item={activeLibraryItem}
-        initialSection={docInitialSection}
-        highlightQuery={docHighlightQuery}
-        onClose={() => setActiveLibraryItem(null)}
-        onNotify={announce}
-        onDownloaded={(updated) => {
-          setActiveLibraryItem((prev) =>
-            prev && prev.canonicalId === updated.canonicalId ? updated : prev,
-          );
-          void loadCatalogues();
-          setUnifiedNonce((n) => n + 1);
-        }}
-        onFindSimilar={handleFindSimilarItem}
-      />
-
-      <PaperDetailDialog
-        paper={activePaper}
-        initialLayout={dialogLayout}
-        initialPage={dialogInitialPage}
-        initialVersion={dialogInitialVersion}
-        highlightQuery={dialogHighlightQuery}
-        isSelected={activePaper ? selectedIds.has(activePaper.id) : false}
-        onToggleSelect={toggleSelectPaper}
-        onSelectCategory={handleSelectCategory}
-        onClose={() => {
-          setActivePaper(null);
-          setDialogInitialPage(undefined);
-          setDialogInitialVersion(undefined);
-          setDialogHighlightQuery(undefined);
-        }}
-        onNotify={announce}
-        onDownloaded={() => {
-          if (downloadedOnly) {
-            setQueryNonce((n) => n + 1);
+        {/* Panel 3: Toggleable Right Context, Search & Help Panel */}
+        <ContextPanel
+          open={contextOpen}
+          activeTab={contextTab}
+          onTabChange={setContextTab}
+          helpTopic={helpTopic}
+          onHelpTopicChange={setHelpTopic}
+          contextItem={contextItem}
+          catalogues={catalogues}
+          selectedQueue={selectedQueue}
+          width={contextWidth}
+          onWidthChange={setContextWidth}
+          onClearContext={() => setContextItem(null)}
+          onClose={() => setContextOpen(false)}
+          onOpenPaper={(paper, pageNum, highlightQuery) => {
+            setContextItem({ kind: 'paper', paper });
+            setActiveLibraryItem(null);
+            setDialogLayout('split');
+            setDialogInitialPage(pageNum);
+            setDialogInitialVersion(undefined);
+            setDialogHighlightQuery(highlightQuery);
+            setActivePaper(paper);
+          }}
+          onOpenLibraryItem={(item, pageNum, highlightQuery) =>
+            void handleOpenLibraryItem(item, pageNum, highlightQuery)
           }
-          void loadCatalogues();
-          setUnifiedNonce((n) => n + 1);
-        }}
-        onFindSimilar={handleFindSimilarPaper}
+          onFindSimilar={(catalogueId, itemId, title) =>
+            setSimilarSource({ catalogueId, itemId, title })
+          }
+          onOpenSettingsTab={openSettingsTab}
+          onNotify={announce}
+        />
+      </div>
+
+      {/* Slim live status bar only when background indexing is active */}
+      {status?.mode === 'indexing' && (
+        <footer className="lip-statusbar shrink-0" aria-label="Indexing status">
+          <span className="sb-status">INDEXING {status.progressPercent}%</span>
+          <span className="sb-center truncate">
+            Indexing {status.filePath} ({status.indexedCount.toLocaleString('en-US')} records)
+          </span>
+        </footer>
+      )}
+
+      <ToastStack toasts={toasts} onDismiss={dismissToast} />
+
+      <CommandPalette
+        open={paletteOpen}
+        onClose={() => setPaletteOpen(false)}
+        commands={paletteCommands}
+        onOpenLibraryItem={(item, pageNum, highlightQuery) =>
+          void handleOpenLibraryItem(item, pageNum, highlightQuery)
+        }
+        onOpenPassage={(passage, q) => void handleInspectContextPassage(passage, q)}
       />
 
       <SimilarItemsDialog

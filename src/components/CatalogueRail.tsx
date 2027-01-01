@@ -62,7 +62,7 @@ export function CatalogueRail({
   return (
     <nav
       aria-label="Library catalogues"
-      className="mb-4 flex flex-wrap items-center gap-1.5 rounded-xl border border-border bg-surface p-1.5 shadow-xs"
+      className="mb-4 flex flex-wrap items-center gap-1.5 rounded-md border border-border bg-surface p-1.5"
     >
       {tabs.map((tab) => {
         const Icon = ICON_MAP[tab.id];
@@ -74,10 +74,10 @@ export function CatalogueRail({
             onClick={() => onSelectCatalogue(tab.id)}
             aria-pressed={active}
             className={cn(
-              'inline-flex items-center gap-2 rounded-lg px-3 py-1.5 text-sm font-medium transition-colors cursor-pointer min-h-9',
+              'inline-flex items-center gap-2 rounded-sm border px-3 py-1.5 font-mono text-xs font-semibold transition-colors cursor-pointer min-h-8',
               active
-                ? 'bg-primary-soft text-primary font-semibold'
-                : 'text-muted-foreground hover:bg-surface-hover hover:text-foreground',
+                ? 'border-primary bg-primary-soft text-primary font-bold'
+                : 'border-transparent text-muted-foreground hover:bg-surface-hover hover:text-foreground',
             )}
           >
             <Icon className="size-4 shrink-0" aria-hidden="true" />

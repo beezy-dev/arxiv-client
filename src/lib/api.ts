@@ -1,5 +1,8 @@
 import type {
   ArxivPaper,
+  ArxivSettings,
+  MetadataPathValidation,
+  PathCompletionResponse,
   CatalogueFacet,
   CatalogueSummary,
   CategoryCount,
@@ -500,7 +503,84 @@ export async function cancelSemanticIndex(): Promise<SemanticIndexJobStatus> {
   return (await res.json()) as SemanticIndexJobStatus;
 }
 
+export async function fetchArxivSettings(
+  signal?: AbortSignal,
+): Promise<ArxivSettings> {
+  const res = await fetch('/api/settings/arxiv', { signal });
+  if (!res.ok) {
+    const body = (await res.json().catch(() => null)) as { error?: string } | null;
+    throw new Error(body?.error ?? `Failed to fetch arXiv settings (${res.status})`);
+  }
+  return (await res.json()) as ArxivSettings;
+}
+
+export async function fetchPathCompletions(
+  partialPath: string,
+  kind: 'file' | 'directory' = 'file',
+  signal?: AbortSignal,
+): Promise<PathCompletionResponse> {
+  const qs = new URLSearchParams({ path: partialPath, kind });
+  const res = await fetch(`/api/fs/autocomplete?${qs.toString()}`, { signal });
+  if (!res.ok) {
+    return { baseDir: '', entries: [] };
+  }
+  const data = (await res.json().catch(() => null)) as Partial<PathCompletionResponse> | null;
+  return {
+    baseDir: typeof data?.baseDir === 'string' ? data.baseDir : '',
+    entries: Array.isArray(data?.entries) ? data.entries : [],
+  };
+}
+
+export async function validateArxivMetadataPath(
+  metadataPath: string,
+  signal?: AbortSignal,
+): Promise<MetadataPathValidation> {
+  const res = await fetch('/api/settings/arxiv/validate', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ metadataPath }),
+    signal,
+  });
+  if (!res.ok) {
+    const body = (await res.json().catch(() => null)) as { error?: string } | null;
+    throw new Error(body?.error ?? `Failed to validate path (${res.status})`);
+  }
+  return (await res.json()) as MetadataPathValidation;
+}
+
+export async function fetchLibraryItem(
+  catalogueId: string,
+  itemId: string,
+  signal?: AbortSignal,
+): Promise<LibraryItem> {
+  const res = await fetch(
+    `/api/items/${encodeURIComponent(catalogueId)}/${encodeArxivIdForPath(itemId)}`,
+    { signal },
+  );
+  if (!res.ok) {
+    throw new Error(`Item not found: ${catalogueId}:${itemId}`);
+  }
+  return (await res.json()) as LibraryItem;
+}
+
+export async function updateArxivSettings(
+  metadataPath: string,
+  rebuild = true,
+): Promise<ArxivSettings> {
+  const res = await fetch('/api/settings/arxiv', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ metadataPath: metadataPath.trim(), rebuild }),
+  });
+  if (!res.ok) {
+    const body = (await res.json().catch(() => null)) as { error?: string } | null;
+    throw new Error(body?.error ?? `Failed to update arXiv settings (${res.status})`);
+  }
+  return (await res.json()) as ArxivSettings;
+}
+
 export type {
+  ArxivSettings,
   EmbeddingModelView,
   IndexingTier,
   LibraryItem,

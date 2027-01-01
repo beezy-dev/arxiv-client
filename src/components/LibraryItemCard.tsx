@@ -77,7 +77,7 @@ export function LibraryItemCard({
           </div>
         </div>
 
-        <h3 className="mt-1.5 text-base font-semibold leading-snug tracking-tight text-foreground">
+        <h3 className="mt-1.5 font-serif text-base font-semibold leading-snug tracking-tight text-foreground">
           <button
             type="button"
             onClick={() => onOpen(item)}

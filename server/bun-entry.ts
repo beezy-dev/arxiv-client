@@ -234,6 +234,7 @@ const service = new CatalogService({
   cacheDir: opts.cacheDir,
   localPdfDir: opts.localPdfDir,
   autoIndex: opts.autoIndex,
+  allowPersistedSettings: !opts.explicitMetadataPath,
   useWorker: false,
 });
 const hub = new LibraryHub({ service });

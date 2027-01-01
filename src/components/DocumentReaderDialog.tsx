@@ -1,6 +1,7 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
 import {
   IconAlertTriangle,
+  IconArrowLeft,
   IconCheck,
   IconChevronLeft,
   IconChevronRight,
@@ -23,6 +24,7 @@ import type {
 import { encodeArxivIdForPath } from '@/lib/arxiv';
 import { downloadLibraryItem, fetchItemContent } from '@/lib/api';
 import { MarkdownView } from '@/components/MarkdownView';
+import { ReaderShell, type ReaderVariant } from '@/components/ReaderShell';
 import { Badge } from '@/components/ui/badge';
 import { Button } from '@/components/ui/button';
 import { cn } from '@/lib/utils';
@@ -37,6 +39,7 @@ export interface DocumentReaderDialogProps {
   onNotify: (message: string) => void;
   onDownloaded?: (item: LibraryItem) => void;
   onFindSimilar?: (item: LibraryItem) => void;
+  variant?: ReaderVariant;
 }
 
 type PersonalPdfView = 'pdf' | 'markdown' | 'side-by-side';
@@ -49,8 +52,16 @@ export function DocumentReaderDialog({
   onNotify,
   onDownloaded,
   onFindSimilar,
+  variant = 'dialog',
 }: DocumentReaderDialogProps) {
   const dialogRef = useRef<HTMLDialogElement | null>(null);
+  const closeReader = () => {
+    if (variant === 'inline') {
+      onClose();
+    } else {
+      dialogRef.current?.close();
+    }
+  };
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
 
   const [doc, setDoc] = useState<DocumentMarkdownResponse | null>(null);
@@ -135,8 +146,11 @@ export function DocumentReaderDialog({
     return () => controller.abort();
   }, [item?.catalogueId, item?.id, activeVersion, isAvailable]);
 
+  const needsPersonalPdf = Boolean(item && isPersonalPdf && pdfView !== 'markdown');
+
   useEffect(() => {
-    if (!item || !isPersonalPdf || pdfView === 'markdown') {
+    if (!item || !needsPersonalPdf) {
+      setPdfDoc(null);
       return;
     }
     let cancelled = false;
@@ -166,7 +180,7 @@ export function DocumentReaderDialog({
       void task.destroy();
       if (loaded) void loaded.destroy();
     };
-  }, [item, isPersonalPdf, pdfView]);
+  }, [item, needsPersonalPdf]);
 
   useEffect(() => {
     if (!pdfDoc || !canvasRef.current || pdfView === 'markdown') return;
@@ -214,7 +228,7 @@ export function DocumentReaderDialog({
   const totalSections = doc?.pageCount ?? pdfDoc?.numPages ?? 0;
 
   const currentPage = useMemo(() => {
-    if (!doc) return null;
+    if (!doc || !Array.isArray(doc.pages)) return null;
     return doc.pages.find((p) => p.pageNum === sectionNum) ?? doc.pages[0] ?? null;
   }, [doc, sectionNum]);
 
@@ -233,18 +247,16 @@ export function DocumentReaderDialog({
   };
 
   return (
-    <dialog
-      ref={dialogRef}
-      {...({ closedby: 'any' } as Record<string, string>)}
-      aria-labelledby="document-reader-title"
-      onClose={() => {
-        if (dialogRef.current) dialogRef.current.returnValue = '';
-        onClose();
-      }}
-      className="w-[96vw] max-w-[1400px] h-[90vh] max-h-[90vh] overflow-hidden"
+    <ReaderShell
+      variant={variant}
+      open={Boolean(item)}
+      dialogRef={dialogRef}
+      labelledBy="document-reader-title"
+      onDialogClose={onClose}
+      dialogClassName="w-[96vw] max-w-[1400px] h-[90vh] max-h-[90vh] overflow-hidden"
     >
       {item && (
-        <div className="flex h-full flex-col bg-surface text-foreground">
+        <div className="@container flex h-full flex-col bg-surface text-foreground">
           <div className="flex flex-wrap items-center justify-between gap-3 border-b border-border bg-background-subtle px-4 py-3 sm:px-5">
             <div className="min-w-0 flex-1">
               <div className="flex flex-wrap items-center gap-2 text-xs text-muted-foreground">
@@ -258,7 +270,7 @@ export function DocumentReaderDialog({
               </div>
               <h1
                 id="document-reader-title"
-                className="mt-1 text-base sm:text-lg font-semibold leading-snug text-foreground line-clamp-1"
+                className="mt-1 font-serif text-base sm:text-lg font-semibold leading-snug text-foreground line-clamp-1"
               >
                 {item.title}
               </h1>
@@ -343,10 +355,14 @@ export function DocumentReaderDialog({
                 variant="outline"
                 size="icon"
                 autoFocus
-                onClick={() => dialogRef.current?.close()}
-                aria-label="Close document reader"
+                onClick={closeReader}
+                aria-label={variant === 'inline' ? 'Back to results' : 'Close document reader'}
               >
-                <IconX className="size-4" aria-hidden="true" />
+                {variant === 'inline' ? (
+                  <IconArrowLeft className="size-4" aria-hidden="true" />
+                ) : (
+                  <IconX className="size-4" aria-hidden="true" />
+                )}
               </Button>
             </div>
           </div>
@@ -486,7 +502,7 @@ export function DocumentReaderDialog({
                 className={cn(
                   'flex-1 overflow-auto p-4 min-h-0',
                   isPersonalPdf && pdfView === 'side-by-side'
-                    ? 'grid grid-cols-1 xl:grid-cols-2 gap-4'
+                    ? 'grid grid-cols-1 @4xl:grid-cols-2 gap-4'
                     : '',
                 )}
               >
@@ -532,7 +548,7 @@ export function DocumentReaderDialog({
                             </h2>
                           )}
                           <MarkdownView
-                            markdown={pageEntry.markdown}
+                            markdown={pageEntry.markdown ?? ''}
                             highlightTerms={highlightTerms}
                           />
                         </article>
@@ -545,6 +561,6 @@ export function DocumentReaderDialog({
           )}
         </div>
       )}
-    </dialog>
+    </ReaderShell>
   );
 }

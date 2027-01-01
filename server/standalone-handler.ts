@@ -20,6 +20,7 @@ import {
 import type { IndexingTier, SemanticSettings } from './embeddings/semantic-service.ts';
 import { renderSkillMarkdown } from './agent-skill.ts';
 import { handleMcpMessage } from './mcp-server.ts';
+import { listPathCompletions } from './path-autocomplete.ts';
 import {
   downloadAndSavePdf,
   getLocalPdfStatus,
@@ -29,6 +30,7 @@ import {
 
 export interface StandaloneCliOptions {
   metadataPath: string;
+  explicitMetadataPath?: boolean;
   cacheDir: string;
   localPdfDir: string;
   host: string;
@@ -177,6 +179,7 @@ export function parseCliArgs(
     }
   }
 
+  const explicitMetadataPath = Boolean(metadataPath);
   if (!metadataPath) {
     const cwdCandidate = path.resolve(cwd, 'arxiv-metadata-oai-snapshot.json');
     const execCandidate = path.resolve(execDir, 'arxiv-metadata-oai-snapshot.json');
@@ -197,6 +200,7 @@ export function parseCliArgs(
 
   return {
     metadataPath,
+    explicitMetadataPath,
     cacheDir: resolvedCacheDir,
     localPdfDir: resolvedPdfDir,
     host,
@@ -752,6 +756,55 @@ export function createStandaloneFetchHandler(
             limit: body.limit,
           });
           return jsonResponse(cmp, 200);
+        }
+
+        if (method === 'GET' && pathname === '/api/fs/autocomplete') {
+          const partial = url.searchParams.get('path') ?? '';
+          const kind =
+            url.searchParams.get('kind') === 'directory' ? 'directory' : 'file';
+          return jsonResponse(listPathCompletions(partial, kind), 200);
+        }
+
+        if (method === 'GET' && pathname === '/api/settings/arxiv') {
+          return jsonResponse(service.getArxivSettings(), 200);
+        }
+
+        if (method === 'POST' && pathname === '/api/settings/arxiv/validate') {
+          let body: { metadataPath?: unknown };
+          try {
+            body = (await request.json()) as typeof body;
+          } catch {
+            return jsonResponse({ error: 'Invalid JSON request body.' }, 400);
+          }
+          if (typeof body?.metadataPath !== 'string') {
+            return jsonResponse(
+              { error: 'Missing required field: metadataPath' },
+              400,
+            );
+          }
+          return jsonResponse(service.inspectMetadataPath(body.metadataPath), 200);
+        }
+
+        if (method === 'POST' && pathname === '/api/settings/arxiv') {
+          let body: { metadataPath?: unknown; rebuild?: unknown };
+          try {
+            body = (await request.json()) as typeof body;
+          } catch {
+            return jsonResponse({ error: 'Invalid JSON request body.' }, 400);
+          }
+          if (
+            typeof body?.metadataPath !== 'string' ||
+            !body.metadataPath.trim()
+          ) {
+            return jsonResponse(
+              { error: 'Missing required field: metadataPath' },
+              400,
+            );
+          }
+          const updated = await service.setMetadataPath(body.metadataPath, {
+            autoRebuild: body.rebuild !== false,
+          });
+          return jsonResponse(updated, 200);
         }
 
         if (method === 'GET' && pathname === '/api/status') {

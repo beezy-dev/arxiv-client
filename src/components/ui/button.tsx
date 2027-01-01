@@ -4,20 +4,20 @@ import { cva, type VariantProps } from 'class-variance-authority';
 import { cn } from '@/lib/utils';
 
 const buttonVariants = cva(
-  'inline-flex items-center justify-center gap-1.5 whitespace-nowrap rounded-md text-sm font-medium transition-colors cursor-pointer disabled:pointer-events-none disabled:opacity-50 shrink-0 [&_svg]:size-4 [&_svg]:shrink-0 min-h-8',
+  'inline-flex items-center justify-center gap-1.5 whitespace-nowrap rounded-md font-sans text-xs font-medium transition-colors cursor-pointer disabled:pointer-events-none disabled:opacity-50 shrink-0 [&_svg]:size-4 [&_svg]:shrink-0 min-h-8',
   {
     variants: {
       variant: {
         default:
-          'bg-primary text-primary-foreground shadow-xs hover:opacity-90',
+          'bg-primary text-primary-foreground border border-primary hover:opacity-90',
         secondary:
-          'bg-background-subtle text-foreground border border-border hover:bg-surface-hover',
+          'bg-background-subtle text-foreground border border-border hover:bg-surface-hover hover:border-border-strong',
         outline:
-          'border border-border-strong bg-surface text-foreground hover:bg-surface-hover',
+          'border border-primary/70 bg-background-subtle text-foreground hover:bg-primary-soft hover:border-primary',
         ghost:
           'text-foreground hover:bg-surface-hover',
         soft:
-          'bg-primary-soft text-primary hover:opacity-90',
+          'bg-primary-soft text-primary border border-primary/30 hover:opacity-90',
         destructive:
           'bg-destructive-soft text-destructive border border-destructive/30 hover:opacity-90',
         link:

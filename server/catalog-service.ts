@@ -1,18 +1,30 @@
-import { existsSync, statSync } from 'node:fs';
+import {
+  closeSync,
+  existsSync,
+  mkdirSync,
+  openSync,
+  readFileSync,
+  readSync,
+  statSync,
+  writeFileSync,
+} from 'node:fs';
 import path from 'node:path';
 import { Worker } from 'node:worker_threads';
 import { fileURLToPath } from 'node:url';
-import type {
-  ArxivPaper,
-  CatalogMode,
-  CatalogueId,
-  CategoryCount,
-  DocumentMarkdownResponse,
-  IndexStatus,
-  PaginatedPapersResponse,
-  PaperQuery,
-  PassageIndexStatus,
-  PassageSearchResponse,
+import {
+  ARXIV_KAGGLE_DATASET_URL,
+  type ArxivPaper,
+  type ArxivSettings,
+  type CatalogMode,
+  type CatalogueId,
+  type CategoryCount,
+  type DocumentMarkdownResponse,
+  type IndexStatus,
+  type MetadataPathValidation,
+  type PaginatedPapersResponse,
+  type PaperQuery,
+  type PassageIndexStatus,
+  type PassageSearchResponse,
 } from './types.ts';
 import { getLatestVersion, isValidArxivId } from './gcs-utils.ts';
 import {
@@ -60,14 +72,16 @@ export interface CatalogServiceOptions {
   autoIndex?: boolean;
   useWorker?: boolean;
   dbFileName?: string;
+  allowPersistedSettings?: boolean;
 }
 
 export class CatalogService {
-  readonly metadataPath: string;
+  private _metadataPath: string;
   readonly cacheDir: string;
   readonly localPdfDir: string;
   readonly dbPath: string;
   readonly passagesDbPath: string;
+  readonly settingsPath: string;
   readonly passageStore: PassageStore;
   readonly pdfIndexer: PdfIndexer;
   private readonly autoIndex: boolean;
@@ -86,7 +100,7 @@ export class CatalogService {
   private disposed = false;
 
   constructor(options: CatalogServiceOptions) {
-    this.metadataPath = path.resolve(options.metadataPath);
+    this._metadataPath = path.resolve(options.metadataPath);
     this.cacheDir = path.resolve(options.cacheDir);
     this.localPdfDir = options.localPdfDir
       ? path.resolve(options.localPdfDir)
@@ -96,6 +110,22 @@ export class CatalogService {
       options.dbFileName ?? 'arxiv-index.sqlite',
     );
     this.passagesDbPath = path.join(this.cacheDir, 'arxiv-passages.sqlite');
+    this.settingsPath = path.join(this.cacheDir, 'arxiv-settings.json');
+    if (options.allowPersistedSettings !== false && existsSync(this.settingsPath)) {
+      try {
+        const parsed = JSON.parse(readFileSync(this.settingsPath, 'utf8')) as {
+          metadataPath?: unknown;
+        };
+        if (
+          typeof parsed?.metadataPath === 'string' &&
+          parsed.metadataPath.trim().length > 0
+        ) {
+          this._metadataPath = path.resolve(parsed.metadataPath.trim());
+        }
+      } catch {
+        // ignore unreadable settings file and fall back to configured path
+      }
+    }
     this.passageStore = new PassageStore(this.passagesDbPath);
     this.pdfIndexer = new PdfIndexer({
       passageStore: this.passageStore,
@@ -110,6 +140,159 @@ export class CatalogService {
       options.useWorker ?? (!isBun && existsSync(this.workerScriptPath));
 
     this.init();
+  }
+
+  get metadataPath(): string {
+    return this._metadataPath;
+  }
+
+  getArxivSettings(): ArxivSettings {
+    const exists = existsSync(this._metadataPath);
+    let fileSizeBytes = this.fileSizeBytes;
+    if (exists) {
+      try {
+        fileSizeBytes = statSync(this._metadataPath).size;
+      } catch {
+        // keep cached size
+      }
+    } else {
+      fileSizeBytes = 0;
+    }
+    return {
+      metadataPath: this._metadataPath,
+      exists,
+      fileSizeBytes,
+      cacheDir: this.cacheDir,
+      localPdfDir: this.localPdfDir,
+      dbPath: this.dbPath,
+      kaggleUrl: ARXIV_KAGGLE_DATASET_URL,
+      indexStatus: this.getStatus(),
+    };
+  }
+
+  /** Non-mutating check of a candidate snapshot path with first-record preview. */
+  inspectMetadataPath(candidate: string): MetadataPathValidation {
+    const trimmed = typeof candidate === 'string' ? candidate.trim() : '';
+    const base: MetadataPathValidation = {
+      path: trimmed,
+      valid: false,
+      exists: false,
+      sizeBytes: 0,
+      reason: null,
+      firstRecord: null,
+    };
+    if (!trimmed) {
+      return { ...base, reason: 'Enter the path to arxiv-metadata-oai-snapshot.json.' };
+    }
+    const resolved = path.resolve(trimmed);
+    base.path = resolved;
+    let stats;
+    try {
+      stats = statSync(resolved);
+    } catch {
+      return { ...base, reason: 'File not found.' };
+    }
+    base.exists = true;
+    if (!stats.isFile()) {
+      return { ...base, reason: 'Path is not a regular file.' };
+    }
+    base.sizeBytes = stats.size;
+    if (stats.size === 0) {
+      return { ...base, reason: 'File is empty.' };
+    }
+    let fd: number | null = null;
+    try {
+      fd = openSync(resolved, 'r');
+      const buf = Buffer.alloc(Math.min(64 * 1024, stats.size));
+      const read = readSync(fd, buf, 0, buf.length, 0);
+      const text = buf.subarray(0, read).toString('utf8');
+      const firstLine = text.split('\n', 1)[0];
+      const parsed = JSON.parse(firstLine) as { id?: unknown; title?: unknown };
+      if (typeof parsed?.id !== 'string' || typeof parsed?.title !== 'string') {
+        return {
+          ...base,
+          reason: 'First line is JSON but has no "id" and "title" (expected one arXiv record per line).',
+        };
+      }
+      return {
+        ...base,
+        valid: true,
+        firstRecord: {
+          id: parsed.id,
+          title: parsed.title.replace(/\s+/g, ' ').trim(),
+        },
+      };
+    } catch {
+      return {
+        ...base,
+        reason: 'Not a JSON-lines arXiv snapshot (first line is not valid JSON).',
+      };
+    } finally {
+      if (fd !== null) closeSync(fd);
+    }
+  }
+
+  async setMetadataPath(
+    nextPath: string,
+    options: { autoRebuild?: boolean } = {},
+  ): Promise<ArxivSettings> {
+    if (typeof nextPath !== 'string' || !nextPath.trim()) {
+      throw new Error('Invalid metadata snapshot path: path must be non-empty.');
+    }
+    const resolved = path.resolve(nextPath.trim());
+    if (!existsSync(resolved)) {
+      throw new Error(
+        `Invalid metadata snapshot path: file not found at ${resolved}`,
+      );
+    }
+    let stats;
+    try {
+      stats = statSync(resolved);
+    } catch (err) {
+      throw new Error(
+        `Invalid metadata snapshot path: cannot inspect ${resolved}: ${err instanceof Error ? err.message : String(err)}`,
+      );
+    }
+    if (!stats.isFile()) {
+      throw new Error(
+        `Invalid metadata snapshot path: ${resolved} is not a regular file.`,
+      );
+    }
+
+    this.abortCurrentIndex = true;
+    if (this.worker) {
+      await this.worker.terminate();
+      this.worker = null;
+    }
+    if (this.inProcessTask) {
+      await this.inProcessTask;
+      this.inProcessTask = null;
+    }
+    this.reader?.close();
+    this.reader = null;
+    this.indexedCount = 0;
+    this.bytesRead = 0;
+    this.error = null;
+
+    mkdirSync(this.cacheDir, { recursive: true });
+    writeFileSync(
+      this.settingsPath,
+      JSON.stringify({ metadataPath: resolved }, null, 2),
+      'utf8',
+    );
+
+    this._metadataPath = resolved;
+    this.fileSizeBytes = stats.size;
+
+    if (isIndexValid(this.dbPath, this._metadataPath)) {
+      this.openReader();
+    } else if (options.autoRebuild !== false) {
+      this.startIndexing();
+    } else {
+      this.mode = 'streaming';
+    }
+
+    return this.getArxivSettings();
   }
 
   private init(): void {

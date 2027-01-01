@@ -410,6 +410,40 @@ export interface IndexStatus {
   error: string | null;
 }
 
+export const ARXIV_KAGGLE_DATASET_URL =
+  'https://www.kaggle.com/datasets/Cornell-University/arxiv';
+
+export interface ArxivSettings {
+  metadataPath: string;
+  exists: boolean;
+  fileSizeBytes: number;
+  cacheDir: string;
+  localPdfDir: string;
+  dbPath: string;
+  kaggleUrl: string;
+  indexStatus: IndexStatus;
+}
+
+export interface MetadataPathValidation {
+  path: string;
+  valid: boolean;
+  exists: boolean;
+  sizeBytes: number;
+  reason: string | null;
+  firstRecord: { id: string; title: string } | null;
+}
+
+export interface PathCompletionEntry {
+  path: string;
+  name: string;
+  isDirectory: boolean;
+}
+
+export interface PathCompletionResponse {
+  baseDir: string;
+  entries: PathCompletionEntry[];
+}
+
 export interface LocalPdfStatus {
   id: string;
   version: string;

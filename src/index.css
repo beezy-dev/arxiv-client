@@ -11,30 +11,69 @@
     color-scheme: light;
   }
 
-  --bg: light-dark(#faf9f7, #0d1016);
-  --bg-subtle: light-dark(#f2f0ec, #141923);
-  --surface: light-dark(#ffffff, #171d29);
-  --surface-hover: light-dark(#f7f5f2, #1e2635);
-  --fg: light-dark(#18181b, #f1f5f9);
-  --fg-muted: light-dark(#52525b, #9aa5b5);
-  --border: light-dark(#e4e2dc, #293244);
-  --border-strong: light-dark(#cbc7be, #3a465e);
-  --accent: light-dark(#9e1b32, #e05a6d);
-  --accent-fg: light-dark(#ffffff, #0d1016);
-  --accent-soft: light-dark(#f9eaed, #351821);
-  --info: light-dark(#1d4ed8, #60a5fa);
-  --info-soft: light-dark(#eff6ff, #172554);
+  /* verbose-couscous (Charm Lip Gloss) palette with WCAG AA contrast in light & dark */
+  --backdrop: light-dark(#eeecf4, #0d0d0f);
+  --bg: light-dark(#f7f6fb, #171717);
+  --bg-subtle: light-dark(#eeecf4, #111113);
+  --surface: light-dark(#ffffff, #1f1f22);
+  --surface-hover: light-dark(#f1eef9, #26262b);
+  --fg: light-dark(#17171a, #fafafa);
+  --fg-muted: light-dark(#4b4b57, #b8b8be);
+  --border: light-dark(#cdc8dd, #3f3f46);
+  --border-strong: light-dark(#9f93c2, #585862);
+  --accent: light-dark(#6b46e5, #a78bfa);
+  --accent-fg: light-dark(#ffffff, #0f0b1a);
+  --accent-soft: light-dark(#ede9fe, #2b1f47);
+  --pink: light-dark(#c81e5d, #d62e6e);
+  --pink-bright: light-dark(#c81e5d, #f25d94);
+  --pink-soft: light-dark(#fce7f0, #3a1526);
+  --purple-card: #6b46e5;
+  --purple-soft: light-dark(#5b21b6, #c4b5fd);
+  --status-bar: light-dark(#e5e2ee, #353533);
+  --encoding-bg: #8b3fd0;
+  --info: light-dark(#5b21b6, #c4b5fd);
+  --info-soft: light-dark(#ede9fe, #241b3d);
   --success: light-dark(#15803d, #4ade80);
-  --success-soft: light-dark(#f0fdf4, #143322);
-  --warning: light-dark(#b45309, #fbbf24);
-  --warning-soft: light-dark(#fffbeb, #3b2608);
-  --danger: light-dark(#b91c1c, #f87171);
-  --danger-soft: light-dark(#fef2f2, #3b1214);
-  --ring: light-dark(#9e1b32, #f47284);
-  --radius: 0.625rem;
+  --success-soft: light-dark(#dcfce7, #132c1d);
+  --warning: light-dark(#9a3412, #fbbf24);
+  --warning-soft: light-dark(#fef3c7, #332208);
+  --danger: light-dark(#dc2626, #f87171);
+  --danger-soft: light-dark(#fee2e2, #3b1416);
+  --ring: light-dark(#6b46e5, #a78bfa);
+  --radius: 0.375rem;
+
+  --scrollbar-track: var(--bg-subtle);
+  --scrollbar-thumb: light-dark(#8b78cc, #6b46e5);
+  accent-color: var(--accent);
+  scrollbar-color: var(--scrollbar-thumb) var(--scrollbar-track);
+}
+
+@supports not (scrollbar-color: auto) {
+  :root,
+  .panel-scroll {
+    scrollbar-width: auto;
+  }
+
+  :root::-webkit-scrollbar,
+  .panel-scroll::-webkit-scrollbar {
+    width: 10px;
+    height: 10px;
+  }
+
+  :root::-webkit-scrollbar-thumb,
+  .panel-scroll::-webkit-scrollbar-thumb {
+    background: var(--scrollbar-thumb);
+    border-radius: 999px;
+  }
+
+  :root::-webkit-scrollbar-track,
+  .panel-scroll::-webkit-scrollbar-track {
+    background: var(--scrollbar-track);
+  }
 }
 
 @theme inline {
+  --color-backdrop: var(--backdrop);
   --color-background: var(--bg);
   --color-background-subtle: var(--bg-subtle);
   --color-surface: var(--surface);
@@ -46,6 +85,12 @@
   --color-primary: var(--accent);
   --color-primary-foreground: var(--accent-fg);
   --color-primary-soft: var(--accent-soft);
+  --color-pink: var(--pink);
+  --color-pink-bright: var(--pink-bright);
+  --color-pink-soft: var(--pink-soft);
+  --color-purple-card: var(--purple-card);
+  --color-purple-soft: var(--purple-soft);
+  --color-status-bar: var(--status-bar);
   --color-info: var(--info);
   --color-info-soft: var(--info-soft);
   --color-success: var(--success);
@@ -57,7 +102,7 @@
   --color-ring: var(--ring);
   --font-sans: ui-sans-serif, system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
   --font-serif: ui-serif, Georgia, Cambria, "Times New Roman", Times, serif;
-  --font-mono: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, "Liberation Mono", monospace;
+  --font-mono: 'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, "Liberation Mono", monospace;
 }
 
 *,
@@ -68,15 +113,151 @@
 
 html,
 body {
-  background-color: var(--bg);
+  background-color: var(--backdrop);
   color: var(--fg);
   font-family: var(--font-sans);
   -webkit-font-smoothing: antialiased;
 }
 
+::selection {
+  background: var(--pink);
+  color: #ffffff;
+}
+
 :where(a:any-link, button, input, select, textarea, [tabindex="0"]):focus-visible {
   outline: 2px solid var(--ring);
   outline-offset: 2px;
+  box-shadow: 0 0 0 4px rgb(135 75 253 / 0.22);
+}
+
+@media (forced-colors: active) {
+  :where(a:any-link, button, input, select, textarea, [tabindex="0"]):focus-visible {
+    outline: 3px solid Highlight;
+    box-shadow: none;
+  }
+
+  .lip-statusbar,
+  .lip-pattern-band {
+    border: 1px solid CanvasText;
+  }
+}
+
+/* verbose-couscous Lip Gloss visual utilities */
+.lip-pattern-band {
+  background-color: var(--bg-subtle);
+  background-image:
+    radial-gradient(light-dark(rgb(107 70 229 / 0.14), rgb(255 255 255 / 0.065)) 1px, transparent 1px),
+    linear-gradient(90deg, rgb(135 75 253 / 0.05) 1px, transparent 1px);
+  background-size: 0.75rem 0.75rem, 1.5rem 1.5rem;
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+}
+
+.lip-statusbar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: stretch;
+  font-family: var(--font-mono);
+  font-size: 0.7rem;
+  background: var(--status-bar);
+  color: var(--fg);
+  border-top: 1px solid var(--border);
+}
+
+.sb-status {
+  background: var(--pink);
+  color: #ffffff;
+  font-weight: 800;
+  padding: 0.25rem 0.65rem;
+  display: inline-flex;
+  align-items: center;
+  gap: 0.35rem;
+}
+
+.sb-center {
+  padding: 0.25rem 0.75rem;
+  color: var(--fg);
+  flex: 1 1 12rem;
+  display: inline-flex;
+  align-items: center;
+  min-inline-size: 0;
+}
+
+.sb-encoding {
+  background: var(--encoding-bg);
+  color: #ffffff;
+  font-weight: 700;
+  padding: 0.25rem 0.65rem;
+  display: inline-flex;
+  align-items: center;
+}
+
+.sb-license {
+  background: var(--purple-card);
+  color: #ffffff;
+  font-weight: 700;
+  padding: 0.25rem 0.7rem;
+  display: inline-flex;
+  align-items: center;
+}
+
+/* 3-vertical-panel workspace shell */
+.workspace-shell {
+  display: flex;
+  flex-direction: column;
+  min-block-size: 100dvh;
+  background-color: var(--bg);
+}
+
+.workspace-grid {
+  display: grid;
+  flex: 1 1 auto;
+  min-block-size: 0;
+  grid-template-columns: minmax(0, 1fr);
+  --sidebar-width: 244px;
+  --context-width: 360px;
+}
+
+@media (min-width: 64rem) {
+  .workspace-shell {
+    block-size: 100dvh;
+    overflow: hidden;
+  }
+
+  .workspace-grid {
+    grid-template-columns: var(--sidebar-width) minmax(0, 1fr);
+  }
+
+  .workspace-grid.has-context-panel {
+    grid-template-columns: var(--sidebar-width) minmax(0, 1fr) var(--context-width);
+  }
+}
+
+.panel-scroll {
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  scrollbar-gutter: stable;
+}
+
+.workspace-main-container {
+  container-name: workspace-main;
+  container-type: inline-size;
+}
+
+@media (pointer: coarse) {
+  .touch-target {
+    min-block-size: 2.75rem;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  *,
+  *::before,
+  *::after {
+    scroll-behavior: auto !important;
+    transition-duration: 0.01ms !important;
+    animation-duration: 0.01ms !important;
+  }
 }
 
 .visually-hidden:where(:not(:focus-within, :active)) {
@@ -241,6 +422,47 @@ dialog::backdrop {
 
   .arxiv-table tbody td:nth-child(6)::before {
     content: var(--label-6) ": ";
+    display: block;
+    font-size: 0.75rem;
+    font-weight: 600;
+    color: var(--fg-muted);
+    margin-bottom: 0.25rem;
+  }
+
+  .library-item-table tbody td:nth-child(1)::before,
+  .library-item-table tbody td:nth-child(6)::before {
+    content: none;
+  }
+
+  .library-item-table tbody td:nth-child(2)::before {
+    content: "Title & Authors: ";
+    display: block;
+    font-size: 0.75rem;
+    font-weight: 600;
+    color: var(--fg-muted);
+    margin-bottom: 0.25rem;
+  }
+
+  .library-item-table tbody td:nth-child(3)::before {
+    content: "Categories: ";
+    display: block;
+    font-size: 0.75rem;
+    font-weight: 600;
+    color: var(--fg-muted);
+    margin-bottom: 0.25rem;
+  }
+
+  .library-item-table tbody td:nth-child(4)::before {
+    content: "Format & Date: ";
+    display: block;
+    font-size: 0.75rem;
+    font-weight: 600;
+    color: var(--fg-muted);
+    margin-bottom: 0.25rem;
+  }
+
+  .library-item-table tbody td:nth-child(5)::before {
+    content: "Actions: ";
     display: block;
     font-size: 0.75rem;
     font-weight: 600;

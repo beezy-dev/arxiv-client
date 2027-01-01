@@ -79,4 +79,52 @@ describe('FilterBar', () => {
     );
     expect(onSearchTextChange).toHaveBeenCalledWith('cat:cs.LG transformer');
   });
+
+  it('toggles secondary filters popover and shows active filter count and chips', async () => {
+    const user = userEvent.setup();
+    const onHasDoiChange = vi.fn();
+    const onYearMonthChange = vi.fn();
+
+    render(
+      <FilterBar
+        searchText=""
+        onSearchTextChange={vi.fn()}
+        field="all"
+        onFieldChange={vi.fn()}
+        yearMonth="2024-05"
+        onYearMonthChange={onYearMonthChange}
+        hasDoi={true}
+        onHasDoiChange={onHasDoiChange}
+        hasJournal={false}
+        onHasJournalChange={vi.fn()}
+        downloadedOnly={false}
+        onDownloadedOnlyChange={vi.fn()}
+        sort="newest"
+        onSortChange={vi.fn()}
+        viewMode="cards"
+        onViewModeChange={vi.fn()}
+        activeCategory=""
+        onClearCategory={vi.fn()}
+        onClearAll={vi.fn()}
+        hasAnyFilter={true}
+        isIndexed={true}
+      />,
+    );
+
+    const filtersBtn = screen.getByRole('button', { name: /Filters\s*2/i });
+    expect(filtersBtn).toHaveAttribute('aria-expanded', 'false');
+    expect(screen.queryByLabelText('Has DOI')).not.toBeInTheDocument();
+
+    await user.click(filtersBtn);
+    expect(filtersBtn).toHaveAttribute('aria-expanded', 'true');
+    expect(screen.getByLabelText('Has DOI')).toBeChecked();
+
+    await user.click(screen.getByRole('button', { name: 'Remove Has DOI filter' }));
+    expect(onHasDoiChange).toHaveBeenCalledWith(false);
+
+    await user.click(
+      screen.getByRole('button', { name: 'Remove month filter 2024-05' }),
+    );
+    expect(onYearMonthChange).toHaveBeenCalledWith('');
+  });
 });

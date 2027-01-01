@@ -130,6 +130,9 @@ type Block =
   | { type: 'paragraph'; text: string };
 
 function parseBlocks(markdown: string): Block[] {
+  if (typeof markdown !== 'string' || !markdown) {
+    return [];
+  }
   const lines = markdown.replace(/\r\n?/g, '\n').split('\n');
   const blocks: Block[] = [];
   let i = 0;
