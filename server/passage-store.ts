@@ -4,11 +4,12 @@ import type {
   CatalogueId,
   DocumentMarkdownResponse,
   ExtractedPageMarkdown,
+  ItemFormat,
   PassageChunkRow,
   PassageMatch,
   PassageSearchResponse,
 } from './types.ts';
-import { toCanonicalId, type TextChunk } from './chunker.ts';
+import { chunkPageText, toCanonicalId, type TextChunk } from './chunker.ts';
 import {
   initPassageSchema,
   openSqliteDatabase,
@@ -395,6 +396,145 @@ export class PassageStore {
     }
 
     return orphans.length;
+  }
+
+  /**
+   * Updates a single page's Markdown transcript (e.g., from the OCR workspace),
+   * re-chunking and indexing it into FTS5 immediately while pruning orphans.
+   */
+  upsertPageTranscript(input: {
+    catalogueId: CatalogueId;
+    itemId: string;
+    version: string;
+    pageNum: number;
+    markdown: string;
+    format?: ItemFormat;
+  }): { chunksIndexed: number } {
+    const pageNum = Math.max(1, Math.floor(input.pageNum));
+    const markdown = input.markdown.trim();
+    const charCount = markdown.length;
+    const chunks = chunkPageText(markdown);
+
+    this.db.exec('BEGIN IMMEDIATE');
+    try {
+      this.db
+        .prepare(
+          'DELETE FROM content_occurrences WHERE catalogue_id = ? AND item_id = ? AND version = ? AND page_num = ?',
+        )
+        .run(input.catalogueId, input.itemId, input.version, pageNum);
+      this.db
+        .prepare(
+          'DELETE FROM content_pages WHERE catalogue_id = ? AND item_id = ? AND version = ? AND page_num = ?',
+        )
+        .run(input.catalogueId, input.itemId, input.version, pageNum);
+      this.db
+        .prepare(
+          'DELETE FROM content_low_text_pages WHERE catalogue_id = ? AND item_id = ? AND version = ? AND page_num = ?',
+        )
+        .run(input.catalogueId, input.itemId, input.version, pageNum);
+
+      this.db
+        .prepare(
+          `INSERT INTO content_pages (
+            catalogue_id, item_id, version, page_num, markdown, char_count, has_images
+          ) VALUES (?, ?, ?, ?, ?, ?, 0)`,
+        )
+        .run(
+          input.catalogueId,
+          input.itemId,
+          input.version,
+          pageNum,
+          markdown,
+          charCount,
+        );
+
+      if (charCount < LOW_TEXT_CHAR_THRESHOLD) {
+        this.db
+          .prepare(
+            `INSERT INTO content_low_text_pages (
+              catalogue_id, item_id, version, page_num, char_count, has_images
+            ) VALUES (?, ?, ?, ?, ?, 0)`,
+          )
+          .run(input.catalogueId, input.itemId, input.version, pageNum, charCount);
+      }
+
+      const findChunkByKey = this.db.prepare(
+        'SELECT id FROM content_chunks WHERE content_key = ?',
+      );
+      const insertChunk = this.db.prepare(
+        'INSERT INTO content_chunks (content_key, text, token_est, page_hint) VALUES (?, ?, ?, ?)',
+      );
+      const insertFts = this.db.prepare(
+        'INSERT INTO content_chunks_fts (rowid, text) VALUES (?, ?)',
+      );
+      const insertOcc = this.db.prepare(
+        `INSERT INTO content_occurrences (
+          catalogue_id, item_id, version, page_num, ordinal, chunk_id, char_start, char_end
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+      );
+
+      for (const chunk of chunks) {
+        const existing = findChunkByKey.get(chunk.contentKey) as
+          | { id: number | bigint }
+          | undefined;
+        let chunkId: number;
+        if (existing) {
+          chunkId = Number(existing.id);
+        } else {
+          const res = insertChunk.run(
+            chunk.contentKey,
+            chunk.text,
+            chunk.tokenEst,
+            pageNum,
+          );
+          chunkId = Number(res.lastInsertRowid);
+          insertFts.run(chunkId, chunk.text);
+        }
+        insertOcc.run(
+          input.catalogueId,
+          input.itemId,
+          input.version,
+          pageNum,
+          chunk.ordinal,
+          chunkId,
+          chunk.charStart,
+          chunk.charEnd,
+        );
+      }
+
+      const existingFile = this.getIndexedFile(
+        input.catalogueId,
+        input.itemId,
+        input.version,
+      );
+      const nextPageCount = Math.max(existingFile?.page_count ?? 0, pageNum);
+      this.db
+        .prepare(
+          `INSERT INTO content_files (
+            catalogue_id, item_id, version, format, file_hash, page_count, indexed_at, status
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, 'indexed')
+          ON CONFLICT(catalogue_id, item_id, version) DO UPDATE SET
+            page_count = MAX(content_files.page_count, excluded.page_count),
+            indexed_at = excluded.indexed_at,
+            status = 'indexed'`,
+        )
+        .run(
+          input.catalogueId,
+          input.itemId,
+          input.version,
+          existingFile?.format ?? input.format ?? 'pdf',
+          existingFile?.file_hash ?? 'ocr-manual',
+          nextPageCount,
+          new Date().toISOString(),
+        );
+
+      this.pruneOrphanedChunks();
+      this.db.exec('COMMIT');
+      return { chunksIndexed: chunks.length };
+    } catch (err) {
+      this.db.exec('ROLLBACK');
+      throw err;
+    }
   }
 
   getDocumentMarkdown(

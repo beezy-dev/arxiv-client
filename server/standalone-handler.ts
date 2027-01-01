@@ -2,7 +2,9 @@ import { existsSync } from 'node:fs';
 import path from 'node:path';
 import type {
   ArxivPaper,
+  ByomModelInput,
   ItemFormat,
+  OcrSettings,
   PaperQuery,
   PaperSearchField,
   PaperSortOrder,
@@ -20,6 +22,7 @@ import {
 import type { IndexingTier, SemanticSettings } from './embeddings/semantic-service.ts';
 import { renderSkillMarkdown } from './agent-skill.ts';
 import { handleMcpMessage } from './mcp-server.ts';
+import { OcrService } from './ocr-service.ts';
 import { listPathCompletions } from './path-autocomplete.ts';
 import {
   downloadAndSavePdf,
@@ -413,6 +416,11 @@ export function createStandaloneFetchHandler(
 ): (request: Request) => Promise<Response> {
   const { service, localPdfDir, assets, readAsset } = deps;
   const hub = deps.hub ?? new LibraryHub({ service });
+  const ocrService = new OcrService({
+    cacheDir: service.cacheDir,
+    localPdfDir,
+    passageStore: service.passageStore,
+  });
 
   return async (request: Request): Promise<Response> => {
     const url = new URL(request.url);
@@ -614,6 +622,92 @@ export function createStandaloneFetchHandler(
 
         if (method === 'GET' && pathname === '/api/semantic/models') {
           return jsonResponse({ models: hub.semantic.listModels() }, 200);
+        }
+
+        if (method === 'POST' && pathname === '/api/semantic/models/custom') {
+          let body: ByomModelInput & { skipProbe?: boolean };
+          try {
+            body = (await request.json()) as typeof body;
+          } catch {
+            return jsonResponse({ error: 'Invalid JSON request body.' }, 400);
+          }
+          const result = await hub.semantic.registerCustomModel(body, {
+            skipProbe: body?.skipProbe === true,
+          });
+          return jsonResponse(
+            { ...result, status: hub.semantic.getStatus() },
+            201,
+          );
+        }
+
+        if (
+          method === 'DELETE' &&
+          pathname.startsWith('/api/semantic/models/custom/')
+        ) {
+          const slug = decodeURIComponent(
+            pathname.slice('/api/semantic/models/custom/'.length),
+          );
+          const removed = hub.semantic.removeCustomModel(slug);
+          if (!removed) {
+            return jsonResponse({ error: `Custom model not found: ${slug}` }, 404);
+          }
+          return jsonResponse({ removed: true, status: hub.semantic.getStatus() }, 200);
+        }
+
+        if (method === 'GET' && pathname === '/api/ocr/settings') {
+          return jsonResponse(ocrService.getSettings(), 200);
+        }
+
+        if (method === 'POST' && pathname === '/api/ocr/settings') {
+          let body: Partial<OcrSettings>;
+          try {
+            body = (await request.json()) as Partial<OcrSettings>;
+          } catch {
+            return jsonResponse({ error: 'Invalid JSON request body.' }, 400);
+          }
+          return jsonResponse(ocrService.updateSettings(body), 200);
+        }
+
+        if (method === 'POST' && pathname === '/api/ocr/run') {
+          let body: {
+            imageDataUrl?: string;
+            prompt?: string;
+            overrideSettings?: Partial<OcrSettings>;
+          };
+          try {
+            body = (await request.json()) as typeof body;
+          } catch {
+            return jsonResponse({ error: 'Invalid JSON request body.' }, 400);
+          }
+          const out = await ocrService.runPageOcr({
+            imageDataUrl: body?.imageDataUrl ?? '',
+            prompt: body?.prompt,
+            overrideSettings: body?.overrideSettings,
+          });
+          return jsonResponse(out, 200);
+        }
+
+        if (method === 'POST' && pathname === '/api/ocr/save') {
+          let body: {
+            catalogueId?: string;
+            itemId?: string;
+            version?: string;
+            pageNum?: number;
+            markdown?: string;
+          };
+          try {
+            body = (await request.json()) as typeof body;
+          } catch {
+            return jsonResponse({ error: 'Invalid JSON request body.' }, 400);
+          }
+          const saved = ocrService.savePageTranscript({
+            catalogueId: body?.catalogueId || 'arxiv',
+            itemId: body?.itemId ?? '',
+            version: body?.version ?? 'v1',
+            pageNum: Number(body?.pageNum ?? 1),
+            markdown: body?.markdown ?? '',
+          });
+          return jsonResponse(saved, 200);
         }
 
         if (
@@ -1023,6 +1117,7 @@ export function createStandaloneFetchHandler(
         const isClientError =
           message.startsWith('Invalid ') ||
           message.startsWith('Missing ') ||
+          message.startsWith('No OCR vision endpoint') ||
           message.startsWith('Personal library directory not found') ||
           message.startsWith('Path escapes') ||
           message.startsWith('Downloads are not supported');

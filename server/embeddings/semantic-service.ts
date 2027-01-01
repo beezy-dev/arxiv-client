@@ -1,6 +1,12 @@
 import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
 import path from 'node:path';
-import type { CatalogueId, LibraryItem, PassageStoreLike } from '../types.ts';
+import type {
+  ByomModelInput,
+  ByomProbeResult,
+  CatalogueId,
+  LibraryItem,
+  PassageStoreLike,
+} from '../types.ts';
 import { toCanonicalId } from '../chunker.ts';
 import {
   detectComputeEnvironment,
@@ -8,6 +14,13 @@ import {
   type ComputeEnvironmentInfo,
   type EmbeddingBackend,
 } from './backend.ts';
+import {
+  ByomRegistry,
+  normalizeByomSpec,
+  probeEmbeddingBackend,
+  validateByomInput,
+} from './byom.ts';
+import { HttpOpenAiEmbeddingBackend } from './http-openai-backend.ts';
 import { LlamaCppBackend } from './llama-cpp-backend.ts';
 import {
   BUILTIN_EMBEDDING_MODELS,
@@ -102,12 +115,14 @@ export interface SemanticServiceOptions {
   querySource?: SemanticQuerySource;
   backendFactory?: SemanticBackendFactory;
   environment?: ComputeEnvironmentInfo;
+  globalModelsPath?: string;
 }
 
 export class SemanticService {
   readonly cacheDir: string;
   readonly settingsPath: string;
   readonly downloader: ModelDownloader;
+  readonly byomRegistry: ByomRegistry;
   private readonly passageStore: PassageStoreLike;
   private querySource?: SemanticQuerySource;
   private readonly backendFactory: SemanticBackendFactory;
@@ -142,6 +157,10 @@ export class SemanticService {
     this.cacheDir = options.cacheDir;
     this.settingsPath = path.join(this.cacheDir, 'embeddings-settings.json');
     this.downloader = new ModelDownloader(this.cacheDir);
+    this.byomRegistry = new ByomRegistry({
+      cacheDir: this.cacheDir,
+      globalModelsPath: options.globalModelsPath,
+    });
     this.passageStore = options.passageStore;
     this.querySource = options.querySource;
     this.envOverride = options.environment;
@@ -151,6 +170,34 @@ export class SemanticService {
     this.backendFactory =
       options.backendFactory ??
       (({ spec, dims, modelDir, format, env, preferredBackend, cacheDir }) => {
+        if (spec.byomSource?.kind === 'http-openai') {
+          return new HttpOpenAiEmbeddingBackend({
+            model: spec,
+            baseUrl: spec.byomSource.baseUrl,
+            modelName: spec.byomSource.modelName,
+            apiKeyEnv: spec.byomSource.apiKeyEnv,
+            dims,
+          });
+        }
+        if (spec.byomSource?.kind === 'local-gguf') {
+          return new LlamaCppBackend({
+            model: spec,
+            ggufPath: spec.byomSource.ggufPath,
+            device: env.selectedDevice,
+            dims,
+            cacheDir,
+          });
+        }
+        if (spec.byomSource?.kind === 'local-onnx') {
+          return new OnnxEmbeddingBackend({
+            model: spec,
+            modelDir: spec.byomSource.modelDir,
+            device: env.selectedDevice,
+            dims,
+            cacheDir,
+          });
+        }
+
         const useLlama =
           preferredBackend === 'llama-cpp' ||
           (preferredBackend === 'auto' && format === 'gguf') ||
@@ -182,6 +229,19 @@ export class SemanticService {
     this.querySource = source;
   }
 
+  resolveModelSpec(slug: string): EmbeddingModelSpec | undefined {
+    return getModelSpec(slug) ?? this.byomRegistry.get(slug);
+  }
+
+  private getAllModelSpecs(): EmbeddingModelSpec[] {
+    return [...BUILTIN_EMBEDDING_MODELS, ...this.byomRegistry.list()];
+  }
+
+  private isModelInstalled(slug: string): boolean {
+    if (this.byomRegistry.get(slug)) return true;
+    return this.downloader.isInstalled(slug);
+  }
+
   private loadSettings(): SemanticSettings {
     if (!existsSync(this.settingsPath)) {
       return { ...DEFAULT_SETTINGS };
@@ -190,7 +250,9 @@ export class SemanticService {
       const parsed = JSON.parse(
         readFileSync(this.settingsPath, 'utf8'),
       ) as Partial<SemanticSettings>;
-      const spec = getModelSpec(parsed.activeModelSlug ?? DEFAULT_SETTINGS.activeModelSlug);
+      const spec = this.resolveModelSpec(
+        parsed.activeModelSlug ?? DEFAULT_SETTINGS.activeModelSlug,
+      );
       const slug = spec?.slug ?? DEFAULT_SETTINGS.activeModelSlug;
       const dims =
         spec && typeof parsed.activeDims === 'number' && spec.supportedDims.includes(parsed.activeDims)
@@ -225,7 +287,7 @@ export class SemanticService {
     const key = makeVectorStoreSlug(modelSlug, dims);
     let store = this.stores.get(key);
     if (!store) {
-      const spec = getModelSpec(modelSlug);
+      const spec = this.resolveModelSpec(modelSlug);
       store = new VectorStore({
         cacheDir: this.cacheDir,
         modelSlug,
@@ -247,7 +309,7 @@ export class SemanticService {
   getStatus(): SemanticStatusResponse {
     const env = this.getEnvironment();
     const activeInstalled =
-      this.downloader.isInstalled(this.settings.activeModelSlug) ||
+      this.isModelInstalled(this.settings.activeModelSlug) ||
       this.hasCustomBackendFactory;
     const stats = this.hasVectorFiles(this.settings.activeModelSlug, this.settings.activeDims)
       ? this.getStore(this.settings.activeModelSlug, this.settings.activeDims).getStats()
@@ -263,8 +325,9 @@ export class SemanticService {
   }
 
   listModels(): EmbeddingModelView[] {
-    return BUILTIN_EMBEDDING_MODELS.map((spec) => {
-      const manifest = this.downloader.getInstalledManifest(spec.slug);
+    return this.getAllModelSpecs().map((spec) => {
+      const isCustom = Boolean(spec.isCustom);
+      const manifest = isCustom ? null : this.downloader.getInstalledManifest(spec.slug);
       const dims =
         spec.slug === this.settings.activeModelSlug
           ? this.settings.activeDims
@@ -274,17 +337,116 @@ export class SemanticService {
         : null;
       return {
         ...spec,
-        installed: manifest !== null,
-        installedFormat: manifest?.format ?? null,
+        installed: isCustom || manifest !== null,
+        installedFormat: isCustom
+          ? spec.byomSource?.kind === 'local-gguf'
+            ? 'gguf'
+            : 'onnx'
+          : manifest?.format ?? null,
         downloadState: this.downloader.getDownloadState(spec.slug),
         vectorStats: stats,
       };
     });
   }
 
+  /**
+   * Registers a custom Bring Your Own Model (local ONNX, local GGUF, or
+   * OpenAI-compatible HTTP endpoint) after running an automated probe check.
+   */
+  async registerCustomModel(
+    input: ByomModelInput,
+    options: { skipProbe?: boolean; fetchImpl?: typeof fetch } = {},
+  ): Promise<{ model: EmbeddingModelSpec; probe: ByomProbeResult }> {
+    validateByomInput(input);
+    const provisional = normalizeByomSpec(input);
+
+    let probe: ByomProbeResult = {
+      ok: true,
+      detectedDims: provisional.nativeDims,
+      l2Norm: 1,
+      latencyMs: 0,
+    };
+    let probeVector: Float32Array | null = null;
+
+    if (!options.skipProbe) {
+      const env = this.getEnvironment();
+      const format: ModelArtifactFormat =
+        provisional.byomSource?.kind === 'local-gguf' ? 'gguf' : 'onnx';
+      const backend =
+        provisional.byomSource?.kind === 'http-openai' && options.fetchImpl
+          ? new HttpOpenAiEmbeddingBackend({
+              model: provisional,
+              baseUrl: provisional.byomSource.baseUrl,
+              modelName: provisional.byomSource.modelName,
+              apiKeyEnv: provisional.byomSource.apiKeyEnv,
+              dims: input.nativeDims ? provisional.defaultDims : 0,
+              fetchImpl: options.fetchImpl,
+            })
+          : this.backendFactory({
+              spec: provisional,
+              dims: input.nativeDims ? provisional.defaultDims : 0,
+              modelDir:
+                provisional.byomSource?.kind === 'local-onnx'
+                  ? provisional.byomSource.modelDir
+                  : this.downloader.getModelDir(provisional.slug),
+              format,
+              env,
+              preferredBackend:
+                provisional.byomSource?.kind === 'http-openai'
+                  ? 'http-openai'
+                  : provisional.byomSource?.kind === 'local-gguf'
+                    ? 'llama-cpp'
+                    : 'onnx',
+              cacheDir: this.cacheDir,
+            });
+      try {
+        const res = await probeEmbeddingBackend(backend);
+        probe = res.result;
+        probeVector = res.probeVector;
+      } finally {
+        await backend.unload().catch(() => {});
+      }
+      if (!probe.ok) {
+        throw new Error(`Invalid BYOM probe: ${probe.error ?? 'probe failed'}`);
+      }
+    }
+
+    const finalSpec = normalizeByomSpec(
+      input,
+      probe.detectedDims > 0 ? probe.detectedDims : undefined,
+    );
+    const saved = this.byomRegistry.upsert(finalSpec);
+
+    if (probeVector && probeVector.length === saved.defaultDims) {
+      const store = this.getStore(saved.slug, saved.defaultDims);
+      store.setProbeVector(probeVector, {
+        pooling: saved.pooling,
+        queryPrefix: saved.queryPrefix,
+        documentPrefix: saved.documentPrefix,
+      });
+    }
+
+    return { model: saved, probe };
+  }
+
+  removeCustomModel(slug: string): boolean {
+    const removed = this.byomRegistry.remove(slug);
+    if (!removed) return false;
+    if (this.activeBackend?.model.slug === slug) {
+      const toUnload = this.activeBackend;
+      this.activeBackend = null;
+      this.activeBackendKey = '';
+      void toUnload.unload().catch(() => {});
+    }
+    if (this.settings.activeModelSlug === slug) {
+      this.saveSettings({ ...DEFAULT_SETTINGS });
+    }
+    return true;
+  }
+
   updateSettings(patch: Partial<SemanticSettings>): SemanticSettings {
     const nextSlug = patch.activeModelSlug ?? this.settings.activeModelSlug;
-    const spec = getModelSpec(nextSlug);
+    const spec = this.resolveModelSpec(nextSlug);
     if (!spec) {
       throw new UnknownModelError(nextSlug);
     }
@@ -363,7 +525,7 @@ export class SemanticService {
   }
 
   resolveStoreDims(modelSlug: string, requestedDims?: number): number {
-    const spec = getModelSpec(modelSlug);
+    const spec = this.resolveModelSpec(modelSlug);
     if (!spec) {
       throw new UnknownModelError(modelSlug);
     }
@@ -439,7 +601,7 @@ export class SemanticService {
       dims: number;
       activeVectors: number;
     }> = [];
-    for (const spec of BUILTIN_EMBEDDING_MODELS) {
+    for (const spec of this.getAllModelSpecs()) {
       const candidates = Array.from(
         new Set([
           ...(spec.slug === this.settings.activeModelSlug ? [this.settings.activeDims] : []),
@@ -600,7 +762,7 @@ export class SemanticService {
     let targets: Array<{ spec: EmbeddingModelSpec; dims: number }>;
     if (options.modelSlugs && options.modelSlugs.length > 0) {
       targets = options.modelSlugs.map((slug) => {
-        const spec = getModelSpec(slug);
+        const spec = this.resolveModelSpec(slug);
         if (!spec) throw new UnknownModelError(slug);
         return { spec, dims: this.resolveStoreDims(slug) };
       });
@@ -609,7 +771,7 @@ export class SemanticService {
       if (indexed.length > 0) {
         targets = indexed.map((entry) => ({ spec: entry.spec, dims: entry.dims }));
       } else {
-        const fallbackSpec = getModelSpec(this.settings.activeModelSlug)!;
+        const fallbackSpec = this.resolveModelSpec(this.settings.activeModelSlug)!;
         targets = [{ spec: fallbackSpec, dims: this.settings.activeDims }];
       }
     }
@@ -695,12 +857,15 @@ export class SemanticService {
   }
 
   private async ensureBackend(): Promise<{ backend: EmbeddingBackend; store: VectorStore; spec: EmbeddingModelSpec }> {
-    const spec = getModelSpec(this.settings.activeModelSlug);
+    const spec = this.resolveModelSpec(this.settings.activeModelSlug);
     if (!spec) throw new UnknownModelError(this.settings.activeModelSlug);
     const dims = this.settings.activeDims;
     const env = this.getEnvironment();
     const manifest = this.downloader.getInstalledManifest(spec.slug);
-    const format: ModelArtifactFormat = manifest?.format ?? spec.artifacts[0].format;
+    const format: ModelArtifactFormat =
+      manifest?.format ??
+      spec.artifacts[0]?.format ??
+      (spec.byomSource?.kind === 'local-gguf' ? 'gguf' : 'onnx');
     const key = `${spec.slug}:${dims}:${this.settings.preferredBackend}:${format}`;
 
     if (!this.activeBackend || this.activeBackendKey !== key) {
@@ -710,7 +875,10 @@ export class SemanticService {
       this.activeBackend = this.backendFactory({
         spec,
         dims,
-        modelDir: this.downloader.getModelDir(spec.slug),
+        modelDir:
+          spec.byomSource?.kind === 'local-onnx'
+            ? spec.byomSource.modelDir
+            : this.downloader.getModelDir(spec.slug),
         format,
         env,
         preferredBackend: this.settings.preferredBackend,

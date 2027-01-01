@@ -229,4 +229,90 @@ describe('EmbeddingsPanel', () => {
       );
     });
   });
+
+  it('registers a custom HTTP BYOM model and allows removing custom models', async () => {
+    const customModel = {
+      ...MOCK_MODELS[0],
+      slug: 'ollama-bge-m3',
+      name: 'Ollama BGE-M3',
+      family: 'custom',
+      license: 'Custom',
+      recommended: false,
+      isCustom: true,
+      byomSource: {
+        kind: 'http-openai',
+        baseUrl: 'http://localhost:11434/v1',
+        modelName: 'bge-m3',
+      },
+      installed: true,
+      installedFormat: 'http-openai',
+      artifacts: [],
+    };
+    let currentModels: unknown[] = [...MOCK_MODELS];
+
+    const fetchSpy = vi.spyOn(globalThis, 'fetch').mockImplementation(async (input, init) => {
+      const url = String(input);
+      if (url === '/api/semantic/status') {
+        return new Response(JSON.stringify(MOCK_STATUS), {
+          status: 200,
+          headers: { 'content-type': 'application/json' },
+        });
+      }
+      if (url === '/api/semantic/models') {
+        return new Response(JSON.stringify({ models: currentModels }), {
+          status: 200,
+          headers: { 'content-type': 'application/json' },
+        });
+      }
+      if (url === '/api/semantic/models/custom' && init?.method === 'POST') {
+        currentModels = [...MOCK_MODELS, customModel];
+        return new Response(
+          JSON.stringify({
+            model: customModel,
+            probe: { ok: true, detectedDims: 1024, l2Norm: 1.0, latencyMs: 12 },
+            status: MOCK_STATUS,
+          }),
+          { status: 201, headers: { 'content-type': 'application/json' } },
+        );
+      }
+      if (url === '/api/semantic/models/custom/ollama-bge-m3' && init?.method === 'DELETE') {
+        currentModels = [...MOCK_MODELS];
+        return new Response(
+          JSON.stringify({ removed: true, status: MOCK_STATUS }),
+          { status: 200, headers: { 'content-type': 'application/json' } },
+        );
+      }
+      return new Response('{}', { status: 200 });
+    });
+
+    const user = userEvent.setup();
+    render(<EmbeddingsPanel onNotify={vi.fn()} />);
+
+    await waitFor(() => {
+      expect(screen.getByText('Qwen3-Embedding-0.6B')).toBeInTheDocument();
+    });
+
+    await user.click(screen.getByRole('button', { name: /Add Custom Model/i }));
+    await user.type(screen.getByLabelText(/Slug \(unique ID\)/i), 'ollama-bge-m3');
+    await user.type(screen.getByLabelText(/Display Name/i), 'Ollama BGE-M3');
+    await user.type(screen.getByLabelText(/Remote Model Name/i), 'bge-m3');
+    await user.click(screen.getByRole('button', { name: /Probe & Register Model/i }));
+
+    await waitFor(() => {
+      expect(fetchSpy).toHaveBeenCalledWith(
+        '/api/semantic/models/custom',
+        expect.objectContaining({ method: 'POST' }),
+      );
+      expect(screen.getByText('Ollama BGE-M3')).toBeInTheDocument();
+      expect(screen.getByText('Custom (BYOM)')).toBeInTheDocument();
+    });
+
+    await user.click(screen.getByRole('button', { name: /Remove custom model Ollama BGE-M3/i }));
+    await waitFor(() => {
+      expect(fetchSpy).toHaveBeenCalledWith(
+        '/api/semantic/models/custom/ollama-bge-m3',
+        expect.objectContaining({ method: 'DELETE' }),
+      );
+    });
+  });
 });

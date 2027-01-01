@@ -371,9 +371,9 @@ flowchart LR
 ```
 
 1. **Phase 1 *(done)*** — Unified MCP + CLI + `SKILL.md` + Qualifier Chips on branch `feat/phase-1-agent-surface`.
-2. **Phase 2** — Downloaded PDF Passage Indexing + Page-Jump Reader (reuses `pdfjs-dist` already shipped in the repo and establishes the FastCDC chunker & passage engine).
-3. **Phase 3 (`talamasca-library`)** — Generalize into pluggable `CatalogueProvider`s (**arXiv**, **Project Gutenberg**, **Personal Sources**), canonical `(catalogue_id, item_id)` keys, multi-catalogue UI, and EPUB/Markdown/TXT readers *before* building the vector layer.
-4. **Phase 4** — Cross-Platform Multi-Model Semantic Engine (ONNX Runtime / `llama.cpp` + Qwen3 / Nomic / Jina selector) indexing all enabled catalogues with model-isolated `.codes`/`.vecs`.
-5. **Phase 5** — `Find Similar`, Cross-Catalogue UMAP Semantic Map, and Model Comparison once `.vecs` exists.
-6. **Phase 6** — BYOM (local ONNX/GGUF & OpenAI-compatible HTTP endpoints) + optional Local OCR workspace for scanned PDFs across all catalogues.
+2. **Phase 2 *(done)*** — Downloaded PDF Passage Indexing + Page-Jump Reader (reuses `pdfjs-dist` already shipped in the repo and establishes the FastCDC chunker & passage engine).
+3. **Phase 3 (`talamasca-library`) *(done)*** — Generalize into pluggable `CatalogueProvider`s (**arXiv**, **Project Gutenberg**, **Personal Sources**), canonical `(catalogue_id, item_id)` keys, multi-catalogue UI, and EPUB/Markdown/TXT readers *before* building the vector layer.
+4. **Phase 4 *(done)*** — Cross-Platform Multi-Model Semantic Engine (ONNX Runtime / `llama.cpp` + Qwen3 / Nomic / Jina selector) indexing all enabled catalogues with model-isolated `.codes`/`.vecs`.
+5. **Phase 5 *(done)*** — `Find Similar`, Cross-Catalogue UMAP Semantic Map, and Model Comparison once `.vecs` exists.
+6. **Phase 6 *(done)*** — BYOM (local ONNX/GGUF & OpenAI-compatible HTTP endpoints) + optional Local OCR workspace for scanned PDFs across all catalogues.
 7. **Phase 7** — Single- and cross-catalogue evaluation harness, `SIGKILL` resilience benchmarks, and cross-platform `talamasca-library` release automation.

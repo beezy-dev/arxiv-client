@@ -12,6 +12,7 @@ import {
   IconFileTypePdf,
   IconLayoutColumns,
   IconRefresh,
+  IconScan,
   IconX,
   IconZoomIn,
   IconZoomOut,
@@ -37,6 +38,7 @@ import {
   fetchPdfStatus,
 } from '@/lib/api';
 import { MarkdownView } from '@/components/MarkdownView';
+import { OcrWorkspace } from '@/components/OcrWorkspace';
 import { Button } from '@/components/ui/button';
 import { Badge } from '@/components/ui/badge';
 import { Input } from '@/components/ui/input';
@@ -55,7 +57,7 @@ export interface PdfReaderProps {
 }
 
 type ViewerEngine = 'pdfjs' | 'native';
-type ReaderViewMode = 'pdf' | 'markdown' | 'side-by-side';
+type ReaderViewMode = 'pdf' | 'markdown' | 'side-by-side' | 'ocr';
 
 interface HighlightBox {
   leftPct: number;
@@ -258,7 +260,9 @@ export function PdfReader({
 
   const needsPdfJs =
     isDownloaded &&
-    (viewMode === 'side-by-side' || (viewMode === 'pdf' && engine === 'pdfjs'));
+    (viewMode === 'side-by-side' ||
+      viewMode === 'ocr' ||
+      (viewMode === 'pdf' && engine === 'pdfjs'));
 
   // Only load into PDF.js once the file is confirmed stored locally
   useEffect(() => {
@@ -468,7 +472,7 @@ export function PdfReader({
       const page = await pdfDoc.getPage(pageNum);
       const baseViewport = page.getViewport({ scale: 1 });
       const available =
-        viewMode === 'side-by-side'
+        viewMode === 'side-by-side' || viewMode === 'ocr'
           ? Math.floor(viewportRef.current.clientWidth / 2) - 40
           : viewportRef.current.clientWidth - 32;
       if (available > 100 && baseViewport.width > 0) {
@@ -731,6 +735,26 @@ export function PdfReader({
                 <IconLayoutColumns className="size-3" aria-hidden="true" />
                 <span>Side-by-Side</span>
               </button>
+              <button
+                type="button"
+                onClick={() => setViewMode('ocr')}
+                aria-pressed={viewMode === 'ocr'}
+                className={cn(
+                  'inline-flex items-center gap-1 rounded px-2 py-1 text-[11px] font-medium cursor-pointer',
+                  viewMode === 'ocr'
+                    ? 'bg-surface text-foreground shadow-xs'
+                    : 'text-muted-foreground hover:text-foreground',
+                )}
+              >
+                <IconScan className="size-3" aria-hidden="true" />
+                <span>OCR</span>
+                {currentMarkdownPage?.lowText && (
+                  <span
+                    className="size-1.5 rounded-full bg-warning"
+                    aria-label="Low text page detected"
+                  />
+                )}
+              </button>
             </div>
           )}
 
@@ -973,7 +997,7 @@ export function PdfReader({
         ref={viewportRef}
         className={cn(
           'relative flex-1 overflow-auto p-4',
-          viewMode === 'side-by-side' && isDownloaded
+          (viewMode === 'side-by-side' || viewMode === 'ocr') && isDownloaded
             ? 'grid grid-cols-1 @3xl:grid-cols-2 gap-4 min-h-0'
             : 'flex flex-col items-center justify-start',
         )}
@@ -1095,7 +1119,12 @@ export function PdfReader({
           />
         ) : (
           <>
-            <div className={cn('relative flex flex-col items-center', viewMode === 'side-by-side' && 'overflow-auto min-h-0')}>
+            <div
+              className={cn(
+                'relative flex flex-col items-center',
+                (viewMode === 'side-by-side' || viewMode === 'ocr') && 'overflow-auto min-h-0',
+              )}
+            >
               {error ? (
                 <div
                   role="alert"
@@ -1176,6 +1205,57 @@ export function PdfReader({
             {viewMode === 'side-by-side' && (
               <div className="min-h-[320px] h-full min-w-0">
                 {renderMarkdownPane(true)}
+              </div>
+            )}
+
+            {viewMode === 'ocr' && (
+              <div className="min-h-[320px] h-full min-w-0">
+                <OcrWorkspace
+                  catalogueId="arxiv"
+                  itemId={paper.id}
+                  version={selectedVersion}
+                  pageNum={pageNum}
+                  initialMarkdown={currentMarkdownPage?.markdown ?? ''}
+                  lowText={currentMarkdownPage?.lowText}
+                  hasImages={currentMarkdownPage?.hasImages}
+                  onCapturePageImage={() => {
+                    const canvas = canvasRef.current;
+                    if (!canvas || canvas.width === 0 || canvas.height === 0) {
+                      return null;
+                    }
+                    return canvas.toDataURL('image/png');
+                  }}
+                  onSaved={(savedMarkdown) => {
+                    const cacheKey = `${paper.id}::${selectedVersion}`;
+                    markdownCacheRef.current.delete(cacheKey);
+                    setMarkdownDoc((prev) => {
+                      const nextPage = {
+                        pageNum,
+                        markdown: savedMarkdown,
+                        charCount: savedMarkdown.length,
+                        lowText: false,
+                        hasImages: false,
+                      };
+                      const basePages = Array.isArray(prev?.pages) ? prev.pages : [];
+                      const exists = basePages.some((p) => p.pageNum === pageNum);
+                      const updatedPages = exists
+                        ? basePages.map((p) => (p.pageNum === pageNum ? { ...p, ...nextPage } : p))
+                        : [...basePages, nextPage].sort((a, b) => a.pageNum - b.pageNum);
+                      const nextDoc: DocumentMarkdownResponse = {
+                        catalogueId: prev?.catalogueId ?? 'arxiv',
+                        itemId: prev?.itemId ?? paper.id,
+                        canonicalId: prev?.canonicalId ?? `arxiv:${paper.id}`,
+                        version: prev?.version ?? selectedVersion,
+                        pageCount: Math.max(prev?.pageCount ?? numPages, pageNum),
+                        pages: updatedPages,
+                        fullMarkdown: updatedPages.map((p) => p.markdown).join('\n\n'),
+                      };
+                      markdownCacheRef.current.set(cacheKey, nextDoc);
+                      return nextDoc;
+                    });
+                  }}
+                  onNotify={onNotify}
+                />
               </div>
             )}
           </>

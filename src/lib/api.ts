@@ -1,7 +1,11 @@
 import type {
   ArxivPaper,
   ArxivSettings,
+  ByomModelInput,
+  ByomProbeResult,
   MetadataPathValidation,
+  OcrSaveResponse,
+  OcrSettings,
   PathCompletionResponse,
   CatalogueFacet,
   CatalogueSummary,
@@ -359,6 +363,102 @@ export async function fetchSemanticStatus(
   return (await res.json()) as SemanticStatusResponse;
 }
 
+export async function registerCustomEmbeddingModel(
+  input: ByomModelInput & { skipProbe?: boolean },
+): Promise<{
+  model: EmbeddingModelView;
+  probe: ByomProbeResult;
+  status: SemanticStatusResponse;
+}> {
+  const res = await fetch('/api/semantic/models/custom', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(input),
+  });
+  if (!res.ok) {
+    const body = (await res.json().catch(() => null)) as { error?: string } | null;
+    throw new Error(body?.error ?? `Failed to register custom model (${res.status})`);
+  }
+  return (await res.json()) as {
+    model: EmbeddingModelView;
+    probe: ByomProbeResult;
+    status: SemanticStatusResponse;
+  };
+}
+
+export async function removeCustomEmbeddingModel(
+  slug: string,
+): Promise<{ removed: boolean; status: SemanticStatusResponse }> {
+  const res = await fetch(
+    `/api/semantic/models/custom/${encodeURIComponent(slug)}`,
+    { method: 'DELETE' },
+  );
+  if (!res.ok) {
+    const body = (await res.json().catch(() => null)) as { error?: string } | null;
+    throw new Error(body?.error ?? `Failed to remove custom model (${res.status})`);
+  }
+  return (await res.json()) as { removed: boolean; status: SemanticStatusResponse };
+}
+
+export async function fetchOcrSettings(
+  signal?: AbortSignal,
+): Promise<OcrSettings> {
+  const res = await fetch('/api/ocr/settings', { signal });
+  if (!res.ok) throw new Error(`Failed to fetch OCR settings (${res.status})`);
+  return (await res.json()) as OcrSettings;
+}
+
+export async function updateOcrSettings(
+  patch: Partial<OcrSettings>,
+): Promise<OcrSettings> {
+  const res = await fetch('/api/ocr/settings', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(patch),
+  });
+  if (!res.ok) {
+    const body = (await res.json().catch(() => null)) as { error?: string } | null;
+    throw new Error(body?.error ?? `Failed to update OCR settings (${res.status})`);
+  }
+  return (await res.json()) as OcrSettings;
+}
+
+export async function runPageOcr(options: {
+  imageDataUrl: string;
+  prompt?: string;
+  overrideSettings?: Partial<OcrSettings>;
+}): Promise<{ markdown: string; modelName: string }> {
+  const res = await fetch('/api/ocr/run', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(options),
+  });
+  if (!res.ok) {
+    const body = (await res.json().catch(() => null)) as { error?: string } | null;
+    throw new Error(body?.error ?? `OCR failed (${res.status})`);
+  }
+  return (await res.json()) as { markdown: string; modelName: string };
+}
+
+export async function saveOcrTranscript(input: {
+  catalogueId: string;
+  itemId: string;
+  version: string;
+  pageNum: number;
+  markdown: string;
+}): Promise<OcrSaveResponse> {
+  const res = await fetch('/api/ocr/save', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(input),
+  });
+  if (!res.ok) {
+    const body = (await res.json().catch(() => null)) as { error?: string } | null;
+    throw new Error(body?.error ?? `Failed to save OCR transcript (${res.status})`);
+  }
+  return (await res.json()) as OcrSaveResponse;
+}
+
 export async function fetchSemanticModels(
   signal?: AbortSignal,
 ): Promise<EmbeddingModelView[]> {
@@ -581,11 +681,15 @@ export async function updateArxivSettings(
 
 export type {
   ArxivSettings,
+  ByomModelInput,
+  ByomProbeResult,
   EmbeddingModelView,
   IndexingTier,
   LibraryItem,
   ModelComparisonColumn,
   ModelComparisonResponse,
+  OcrSaveResponse,
+  OcrSettings,
   SemanticIndexJobStatus,
   SemanticMapPoint,
   SemanticMapResponse,

@@ -1,5 +1,7 @@
+import type { ByomSourceConfig } from '../types.ts';
+
 export type PoolingMode = 'mean' | 'last_token' | 'cls';
-export type ModelLicense = 'Apache-2.0' | 'CC-BY-NC-4.0';
+export type ModelLicense = 'Apache-2.0' | 'CC-BY-NC-4.0' | 'Custom';
 export type ModelModality = 'text' | 'text+image';
 export type ModelArtifactFormat = 'onnx' | 'gguf';
 
@@ -19,7 +21,7 @@ export interface ModelArtifactSpec {
 export interface EmbeddingModelSpec {
   slug: string;
   name: string;
-  family: 'qwen3' | 'nomic' | 'jina';
+  family: 'qwen3' | 'nomic' | 'jina' | 'custom';
   description: string;
   license: ModelLicense;
   requiresLicenseAck: boolean;
@@ -33,6 +35,8 @@ export interface EmbeddingModelSpec {
   queryPrefix: string;
   documentPrefix: string;
   recommended?: boolean;
+  isCustom?: boolean;
+  byomSource?: ByomSourceConfig;
   artifacts: ModelArtifactSpec[];
 }
 

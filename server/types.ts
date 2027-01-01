@@ -36,9 +36,66 @@ export type BackendKind = 'onnx' | 'llama-cpp' | 'http-openai' | 'mlx';
 export type ComputeDevice = 'cuda' | 'coreml' | 'metal' | 'vulkan' | 'cpu';
 export type IndexingTier = 'downloaded' | 'slice' | 'archive';
 export type PoolingMode = 'mean' | 'last_token' | 'cls';
-export type ModelLicense = 'Apache-2.0' | 'CC-BY-NC-4.0';
+export type ModelLicense = 'Apache-2.0' | 'CC-BY-NC-4.0' | 'Custom';
 export type ModelModality = 'text' | 'text+image';
 export type ModelArtifactFormat = 'onnx' | 'gguf';
+
+export type ByomSourceConfig =
+  | {
+      kind: 'local-onnx';
+      modelDir: string;
+      modelFile?: string;
+      tokenizerFile?: string;
+    }
+  | {
+      kind: 'local-gguf';
+      ggufPath: string;
+    }
+  | {
+      kind: 'http-openai';
+      baseUrl: string;
+      modelName: string;
+      apiKeyEnv?: string;
+    };
+
+export interface ByomModelInput {
+  slug: string;
+  name: string;
+  description?: string;
+  source: ByomSourceConfig;
+  nativeDims?: number;
+  defaultDims?: number;
+  supportedDims?: number[];
+  maxTokens?: number;
+  pooling?: PoolingMode;
+  queryPrefix?: string;
+  documentPrefix?: string;
+}
+
+export interface ByomProbeResult {
+  ok: boolean;
+  detectedDims: number;
+  l2Norm: number;
+  latencyMs: number;
+  error?: string;
+}
+
+export interface OcrSettings {
+  provider: 'http-openai' | 'manual';
+  baseUrl: string;
+  modelName: string;
+  apiKeyEnv: string;
+}
+
+export interface OcrSaveResponse {
+  saved: boolean;
+  catalogueId: CatalogueId;
+  itemId: string;
+  version: string;
+  pageNum: number;
+  sidecarPath: string;
+  chunksIndexed: number;
+}
 
 export interface ModelArtifactFile {
   name: string;
@@ -56,7 +113,7 @@ export interface ModelArtifactSpec {
 export interface EmbeddingModelSpec {
   slug: string;
   name: string;
-  family: 'qwen3' | 'nomic' | 'jina';
+  family: 'qwen3' | 'nomic' | 'jina' | 'custom';
   description: string;
   license: ModelLicense;
   requiresLicenseAck: boolean;
@@ -70,6 +127,8 @@ export interface EmbeddingModelSpec {
   queryPrefix: string;
   documentPrefix: string;
   recommended?: boolean;
+  isCustom?: boolean;
+  byomSource?: ByomSourceConfig;
   artifacts: ModelArtifactSpec[];
 }
 

@@ -1,13 +1,17 @@
 import { useCallback, useEffect, useState } from 'react';
 import {
   IconCheck,
+  IconChevronDown,
+  IconChevronUp,
   IconCpu,
   IconDownload,
   IconPlayerPause,
   IconPlayerPlay,
+  IconPlus,
   IconRefresh,
   IconSparkles,
   IconSquare,
+  IconTrash,
 } from '@tabler/icons-react';
 import {
   cancelSemanticIndex,
@@ -16,12 +20,17 @@ import {
   fetchSemanticModels,
   fetchSemanticStatus,
   pauseSemanticIndex,
+  registerCustomEmbeddingModel,
+  removeCustomEmbeddingModel,
   startSemanticIndex,
   updateSemanticSettings,
+  type ByomModelInput,
+  type ByomProbeResult,
   type EmbeddingModelView,
   type IndexingTier,
   type SemanticStatusResponse,
 } from '@/lib/api';
+import { PathAutocompleteInput } from '@/components/PathAutocompleteInput';
 import { Badge } from '@/components/ui/badge';
 import { Button } from '@/components/ui/button';
 import { Card, CardContent, CardHeader, CardTitle } from '@/components/ui/card';
@@ -48,6 +57,26 @@ export function EmbeddingsPanel({ onNotify }: EmbeddingsPanelProps) {
   const [sliceCatalogue, setSliceCatalogue] = useState<string>('arxiv');
   const [sliceFacet, setSliceFacet] = useState<string>('cs.LG');
   const [sliceMonths, setSliceMonths] = useState<string>('12');
+
+  // BYOM custom model registration form state
+  const [byomOpen, setByomOpen] = useState<boolean>(false);
+  const [byomFormat, setByomFormat] = useState<'http-openai' | 'local-onnx' | 'local-gguf'>('http-openai');
+  const [byomSlug, setByomSlug] = useState<string>('');
+  const [byomName, setByomName] = useState<string>('');
+  const [byomBaseUrl, setByomBaseUrl] = useState<string>('http://localhost:11434/v1');
+  const [byomModelName, setByomModelName] = useState<string>('');
+  const [byomApiKeyEnv, setByomApiKeyEnv] = useState<string>('');
+  const [byomModelDir, setByomModelDir] = useState<string>('');
+  const [byomGgufPath, setByomGgufPath] = useState<string>('');
+  const [byomQueryPrefix, setByomQueryPrefix] = useState<string>('');
+  const [byomDocumentPrefix, setByomDocumentPrefix] = useState<string>('');
+  const [byomPooling, setByomPooling] = useState<'mean' | 'last_token' | 'cls'>('mean');
+  const [byomSubmitting, setByomSubmitting] = useState<boolean>(false);
+  const [byomError, setByomError] = useState<string | null>(null);
+  const [byomProbeResult, setByomProbeResult] = useState<{
+    slug: string;
+    probe: ByomProbeResult;
+  } | null>(null);
 
   const refresh = useCallback(async () => {
     try {
@@ -138,7 +167,9 @@ export function EmbeddingsPanel({ onNotify }: EmbeddingsPanelProps) {
     }
   };
 
-  const handleBackendChange = async (preferredBackend: 'auto' | 'onnx' | 'llama-cpp') => {
+  const handleBackendChange = async (
+    preferredBackend: 'auto' | 'onnx' | 'llama-cpp' | 'http-openai',
+  ) => {
     setError(null);
     try {
       await updateSemanticSettings({ preferredBackend });
@@ -146,6 +177,72 @@ export function EmbeddingsPanel({ onNotify }: EmbeddingsPanelProps) {
       onNotify(`Preferred backend set to ${preferredBackend}.`);
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Failed to update backend preference.');
+    }
+  };
+
+  const handleRegisterByom = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setByomSubmitting(true);
+    setByomError(null);
+    setByomProbeResult(null);
+    try {
+      const source =
+        byomFormat === 'http-openai'
+          ? {
+              kind: 'http-openai' as const,
+              baseUrl: byomBaseUrl.trim(),
+              modelName: byomModelName.trim(),
+              ...(byomApiKeyEnv.trim() ? { apiKeyEnv: byomApiKeyEnv.trim() } : {}),
+            }
+          : byomFormat === 'local-onnx'
+            ? {
+                kind: 'local-onnx' as const,
+                modelDir: byomModelDir.trim(),
+              }
+            : {
+                kind: 'local-gguf' as const,
+                ggufPath: byomGgufPath.trim(),
+              };
+
+      const input: ByomModelInput = {
+        slug: byomSlug.trim(),
+        name: byomName.trim(),
+        source,
+        pooling: byomPooling,
+        ...(byomQueryPrefix ? { queryPrefix: byomQueryPrefix } : {}),
+        ...(byomDocumentPrefix ? { documentPrefix: byomDocumentPrefix } : {}),
+      };
+
+      const res = await registerCustomEmbeddingModel(input);
+      setByomProbeResult({ slug: res.model.slug, probe: res.probe });
+      setByomSlug('');
+      setByomName('');
+      setByomModelName('');
+      setByomApiKeyEnv('');
+      setByomModelDir('');
+      setByomGgufPath('');
+      await refresh();
+      onNotify(
+        `Registered custom model ${res.model.name} (${res.probe.detectedDims}d, L2=${res.probe.l2Norm.toFixed(3)}).`,
+      );
+    } catch (err) {
+      setByomError(err instanceof Error ? err.message : 'Failed to register custom model.');
+    } finally {
+      setByomSubmitting(false);
+    }
+  };
+
+  const handleRemoveCustomModel = async (model: EmbeddingModelView) => {
+    setBusySlug(model.slug);
+    setError(null);
+    try {
+      await removeCustomEmbeddingModel(model.slug);
+      await refresh();
+      onNotify(`Removed custom model ${model.name}.`);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Failed to remove custom model.');
+    } finally {
+      setBusySlug(null);
     }
   };
 
@@ -222,13 +319,16 @@ export function EmbeddingsPanel({ onNotify }: EmbeddingsPanelProps) {
                   id="preferred-backend"
                   value={status?.settings.preferredBackend ?? 'auto'}
                   onChange={(e) =>
-                    void handleBackendChange(e.target.value as 'auto' | 'onnx' | 'llama-cpp')
+                    void handleBackendChange(
+                      e.target.value as 'auto' | 'onnx' | 'llama-cpp' | 'http-openai',
+                    )
                   }
                   className="h-8 rounded-md border border-border-strong bg-surface px-2 text-xs text-foreground cursor-pointer"
                 >
                   <option value="auto">Auto (recommended)</option>
                   <option value="onnx">ONNX Runtime</option>
                   <option value="llama-cpp">llama.cpp (GGUF)</option>
+                  <option value="http-openai">OpenAI-compatible HTTP</option>
                 </select>
               </div>
             </div>
@@ -261,6 +361,7 @@ export function EmbeddingsPanel({ onNotify }: EmbeddingsPanelProps) {
                     <CardTitle className="text-sm flex flex-wrap items-center gap-1.5">
                       <span>{model.name}</span>
                       {model.recommended && <Badge variant="info" className="text-[10px]">Default</Badge>}
+                      {model.isCustom && <Badge variant="outline" className="text-[10px]">Custom (BYOM)</Badge>}
                       {isActive && <Badge variant="success" className="text-[10px]">Active</Badge>}
                     </CardTitle>
                     <div className="flex flex-wrap items-center gap-1.5 text-[11px]">
@@ -290,6 +391,15 @@ export function EmbeddingsPanel({ onNotify }: EmbeddingsPanelProps) {
               </CardHeader>
               <CardContent className="space-y-3 text-xs">
                 <p className="text-muted-foreground leading-relaxed">{model.description}</p>
+                {model.byomSource && (
+                  <p className="font-mono text-[11px] text-muted-foreground break-all">
+                    {model.byomSource.kind === 'http-openai'
+                      ? `HTTP: ${model.byomSource.baseUrl} (${model.byomSource.modelName})`
+                      : model.byomSource.kind === 'local-onnx'
+                        ? `ONNX dir: ${model.byomSource.modelDir}`
+                        : `GGUF: ${model.byomSource.ggufPath}`}
+                  </p>
+                )}
                 {model.vectorStats && (
                   <p className="font-mono text-[11px] text-foreground">
                     Indexed vectors: {model.vectorStats.activeVectors.toLocaleString('en-US')} (
@@ -410,12 +520,272 @@ export function EmbeddingsPanel({ onNotify }: EmbeddingsPanelProps) {
                       <span>Set Active</span>
                     </Button>
                   )}
+
+                  {model.isCustom && (
+                    <Button
+                      size="sm"
+                      variant="outline"
+                      disabled={busySlug === model.slug}
+                      onClick={() => void handleRemoveCustomModel(model)}
+                      aria-label={`Remove custom model ${model.name}`}
+                      className="text-destructive hover:text-destructive"
+                    >
+                      <IconTrash className="size-3.5" aria-hidden="true" />
+                      <span>Remove</span>
+                    </Button>
+                  )}
                 </div>
               </CardContent>
             </Card>
           );
         })}
       </div>
+
+      <Card>
+        <CardHeader className="flex flex-row items-center justify-between gap-2">
+          <CardTitle className="flex items-center gap-2 text-base">
+            <IconPlus className="size-4 text-primary" aria-hidden="true" />
+            <span>Register Custom Model (BYOM)</span>
+          </CardTitle>
+          <Button
+            type="button"
+            size="sm"
+            variant="outline"
+            aria-expanded={byomOpen}
+            onClick={() => setByomOpen((open) => !open)}
+          >
+            {byomOpen ? (
+              <>
+                <IconChevronUp className="size-3.5" aria-hidden="true" />
+                <span>Hide</span>
+              </>
+            ) : (
+              <>
+                <IconChevronDown className="size-3.5" aria-hidden="true" />
+                <span>Add Custom Model</span>
+              </>
+            )}
+          </Button>
+        </CardHeader>
+        {byomOpen && (
+          <CardContent className="space-y-4 text-xs">
+            <p className="text-muted-foreground">
+              Connect an OpenAI-compatible embeddings endpoint (Ollama, vLLM, HuggingFace TEI, LM Studio),
+              a local ONNX directory, or a local GGUF file. Talamasca runs an automated dimension &amp; L2-norm
+              probe before saving to <code className="font-mono">models.json</code>.
+            </p>
+
+            {byomError && (
+              <div
+                role="alert"
+                className="rounded-lg border border-destructive/30 bg-destructive-soft p-2.5 text-xs text-destructive"
+              >
+                {byomError}
+              </div>
+            )}
+
+            {byomProbeResult && (
+              <div
+                role="status"
+                className="rounded-lg border border-success/30 bg-success-soft p-2.5 text-xs text-success"
+              >
+                Verified <span className="font-mono font-semibold">{byomProbeResult.slug}</span>:{' '}
+                {byomProbeResult.probe.detectedDims}d • L2 norm {byomProbeResult.probe.l2Norm.toFixed(4)} •{' '}
+                {byomProbeResult.probe.latencyMs}ms
+              </div>
+            )}
+
+            <form onSubmit={(e) => void handleRegisterByom(e)} className="space-y-3">
+              <div className="grid gap-3 md:grid-cols-3">
+                <div className="space-y-1">
+                  <label htmlFor="byom-format" className="font-medium text-muted-foreground">
+                    Model Format
+                  </label>
+                  <select
+                    id="byom-format"
+                    value={byomFormat}
+                    onChange={(e) =>
+                      setByomFormat(
+                        e.target.value as 'http-openai' | 'local-onnx' | 'local-gguf',
+                      )
+                    }
+                    className="h-8 w-full rounded-md border border-border-strong bg-surface px-2 text-xs text-foreground cursor-pointer"
+                  >
+                    <option value="http-openai">OpenAI-compatible HTTP (Ollama / vLLM / TEI)</option>
+                    <option value="local-onnx">Local ONNX directory</option>
+                    <option value="local-gguf">Local GGUF file (llama.cpp)</option>
+                  </select>
+                </div>
+
+                <div className="space-y-1">
+                  <label htmlFor="byom-slug" className="font-medium text-muted-foreground">
+                    Slug (unique ID)
+                  </label>
+                  <Input
+                    id="byom-slug"
+                    required
+                    value={byomSlug}
+                    onChange={(e) => setByomSlug(e.target.value)}
+                    placeholder="ollama-bge-m3"
+                    className="h-8 font-mono text-xs"
+                  />
+                </div>
+
+                <div className="space-y-1">
+                  <label htmlFor="byom-name" className="font-medium text-muted-foreground">
+                    Display Name
+                  </label>
+                  <Input
+                    id="byom-name"
+                    required
+                    value={byomName}
+                    onChange={(e) => setByomName(e.target.value)}
+                    placeholder="Ollama BGE-M3"
+                    className="h-8 text-xs"
+                  />
+                </div>
+              </div>
+
+              {byomFormat === 'http-openai' && (
+                <div className="grid gap-3 md:grid-cols-3">
+                  <div className="space-y-1">
+                    <label htmlFor="byom-base-url" className="font-medium text-muted-foreground">
+                      Base URL
+                    </label>
+                    <Input
+                      id="byom-base-url"
+                      required
+                      value={byomBaseUrl}
+                      onChange={(e) => setByomBaseUrl(e.target.value)}
+                      placeholder="http://localhost:11434/v1"
+                      className="h-8 font-mono text-xs"
+                    />
+                  </div>
+                  <div className="space-y-1">
+                    <label htmlFor="byom-model-name" className="font-medium text-muted-foreground">
+                      Remote Model Name
+                    </label>
+                    <Input
+                      id="byom-model-name"
+                      required
+                      value={byomModelName}
+                      onChange={(e) => setByomModelName(e.target.value)}
+                      placeholder="bge-m3"
+                      className="h-8 font-mono text-xs"
+                    />
+                  </div>
+                  <div className="space-y-1">
+                    <label htmlFor="byom-api-key-env" className="font-medium text-muted-foreground">
+                      API Key Env Var (optional)
+                    </label>
+                    <Input
+                      id="byom-api-key-env"
+                      value={byomApiKeyEnv}
+                      onChange={(e) => setByomApiKeyEnv(e.target.value)}
+                      placeholder="OPENAI_API_KEY"
+                      className="h-8 font-mono text-xs"
+                    />
+                  </div>
+                </div>
+              )}
+
+              {byomFormat === 'local-onnx' && (
+                <div className="space-y-1">
+                  <label htmlFor="byom-model-dir" className="font-medium text-muted-foreground">
+                    Local ONNX Model Directory
+                  </label>
+                  <PathAutocompleteInput
+                    id="byom-model-dir"
+                    required
+                    kind="directory"
+                    value={byomModelDir}
+                    onValueChange={setByomModelDir}
+                    placeholder="/path/to/onnx-model-dir"
+                    className="h-8 font-mono text-xs"
+                  />
+                </div>
+              )}
+
+              {byomFormat === 'local-gguf' && (
+                <div className="space-y-1">
+                  <label htmlFor="byom-gguf-path" className="font-medium text-muted-foreground">
+                    Local GGUF File Path
+                  </label>
+                  <PathAutocompleteInput
+                    id="byom-gguf-path"
+                    required
+                    kind="file"
+                    value={byomGgufPath}
+                    onValueChange={setByomGgufPath}
+                    placeholder="/path/to/model.gguf"
+                    className="h-8 font-mono text-xs"
+                  />
+                </div>
+              )}
+
+              <div className="grid gap-3 md:grid-cols-3">
+                <div className="space-y-1">
+                  <label htmlFor="byom-pooling" className="font-medium text-muted-foreground">
+                    Pooling
+                  </label>
+                  <select
+                    id="byom-pooling"
+                    value={byomPooling}
+                    onChange={(e) =>
+                      setByomPooling(e.target.value as 'mean' | 'last_token' | 'cls')
+                    }
+                    className="h-8 w-full rounded-md border border-border-strong bg-surface px-2 text-xs text-foreground cursor-pointer"
+                  >
+                    <option value="mean">Mean pooling</option>
+                    <option value="last_token">Last token (causal)</option>
+                    <option value="cls">CLS token</option>
+                  </select>
+                </div>
+                <div className="space-y-1">
+                  <label htmlFor="byom-query-prefix" className="font-medium text-muted-foreground">
+                    Query Prefix (optional)
+                  </label>
+                  <Input
+                    id="byom-query-prefix"
+                    value={byomQueryPrefix}
+                    onChange={(e) => setByomQueryPrefix(e.target.value)}
+                    placeholder="search_query: "
+                    className="h-8 font-mono text-xs"
+                  />
+                </div>
+                <div className="space-y-1">
+                  <label htmlFor="byom-doc-prefix" className="font-medium text-muted-foreground">
+                    Document Prefix (optional)
+                  </label>
+                  <Input
+                    id="byom-doc-prefix"
+                    value={byomDocumentPrefix}
+                    onChange={(e) => setByomDocumentPrefix(e.target.value)}
+                    placeholder="search_document: "
+                    className="h-8 font-mono text-xs"
+                  />
+                </div>
+              </div>
+
+              <div className="flex items-center justify-end gap-2 pt-1">
+                <Button type="submit" size="sm" disabled={byomSubmitting}>
+                  {byomSubmitting ? (
+                    <>
+                      <IconRefresh className="size-3.5 animate-spin" aria-hidden="true" />
+                      <span>Probing &amp; Registering…</span>
+                    </>
+                  ) : (
+                    <>
+                      <IconCheck className="size-3.5" aria-hidden="true" />
+                      <span>Probe &amp; Register Model</span>
+                    </>
+                  )}
+                </Button>
+              </div>
+            </form>
+          </CardContent>
+        )}
+      </Card>
 
       <Card>
         <CardHeader>
