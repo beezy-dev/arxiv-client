@@ -27,6 +27,7 @@ import {
   fetchCatalogues,
   fetchCategories,
   fetchLibraryItems,
+  fetchPaperById,
   fetchPapers,
   fetchStatus,
   triggerIndexRebuild,
@@ -55,6 +56,9 @@ import {
 import { LibraryItemCard } from '@/components/LibraryItemCard';
 import { DocumentReaderDialog } from '@/components/DocumentReaderDialog';
 import { SourcesPanel, type SourcesTab } from '@/components/SourcesPanel';
+import { SimilarItemsDialog } from '@/components/SimilarItemsDialog';
+import { SemanticMap } from '@/components/SemanticMap';
+import { ModelComparisonPanel } from '@/components/ModelComparisonPanel';
 import { Input } from '@/components/ui/input';
 import { Skeleton } from '@/components/ui/skeleton';
 import { Button } from '@/components/ui/button';
@@ -133,6 +137,11 @@ export function App() {
   const [activeLibraryItem, setActiveLibraryItem] = useState<LibraryItem | null>(null);
   const [docInitialSection, setDocInitialSection] = useState<number | undefined>(undefined);
   const [docHighlightQuery, setDocHighlightQuery] = useState<string | undefined>(undefined);
+  const [similarSource, setSimilarSource] = useState<{
+    catalogueId: string;
+    itemId: string;
+    title?: string;
+  } | null>(null);
 
   // Selected paper for modal + embedded PDF reader
   const [activePaper, setActivePaper] = useState<ArxivPaper | null>(null);
@@ -377,6 +386,10 @@ export function App() {
       document.title = `${activeLibraryItem.title} | Talamasca Library`;
     } else if (section === 'bulk') {
       document.title = 'Sources & Bulk | Talamasca Library';
+    } else if (section === 'map') {
+      document.title = 'Semantic Map | Talamasca Library';
+    } else if (section === 'compare') {
+      document.title = 'Model Comparison | Talamasca Library';
     } else {
       document.title = 'Talamasca Library';
     }
@@ -423,6 +436,47 @@ export function App() {
     setPage(1);
     setSection('catalogue');
   }, []);
+
+  const openEmbeddingsSettings = useCallback(() => {
+    setSourcesTab('embeddings');
+    setSection('bulk');
+  }, []);
+
+  const handleFindSimilarPaper = useCallback((paper: ArxivPaper) => {
+    setSimilarSource({
+      catalogueId: 'arxiv',
+      itemId: paper.id,
+      title: paper.title.replace(/\s+/g, ' ').trim(),
+    });
+  }, []);
+
+  const handleFindSimilarItem = useCallback((item: LibraryItem) => {
+    setSimilarSource({
+      catalogueId: item.catalogueId,
+      itemId: item.id,
+      title: item.title,
+    });
+  }, []);
+
+  const handleOpenLibraryItem = useCallback(
+    async (item: LibraryItem, pageNum?: number) => {
+      if (item.catalogueId === 'arxiv') {
+        const embeddedPaper = item.metadata?.paper as ArxivPaper | undefined;
+        const paper = embeddedPaper ?? (await fetchPaperById(item.id).catch(() => null));
+        if (paper) {
+          setDialogLayout('split');
+          setDialogInitialPage(pageNum);
+          setDialogInitialVersion(undefined);
+          setActivePaper(paper);
+          return;
+        }
+      }
+      setDocInitialSection(pageNum ?? 1);
+      setDocHighlightQuery(undefined);
+      setActiveLibraryItem(item);
+    },
+    [],
+  );
 
   const handleClearAll = () => {
     setSearchText('');
@@ -472,7 +526,11 @@ export function App() {
         <h1 className="visually-hidden">
           {section === 'catalogue'
             ? 'Talamasca Library'
-            : 'Sources and Bulk Access'}
+            : section === 'map'
+              ? 'Cross-Catalogue Semantic Map'
+              : section === 'compare'
+                ? 'Embedding Model Comparison'
+                : 'Sources and Bulk Access'}
         </h1>
 
         {section === 'catalogue' && (
@@ -666,6 +724,7 @@ export function App() {
                           onToggleSelect={toggleSelectPaper}
                           onInspect={handleInspect}
                           onInspectPassage={handleInspectPassage}
+                          onFindSimilar={handleFindSimilarPaper}
                           onSelectCategory={handleSelectCategory}
                         />
                       ))}
@@ -679,6 +738,7 @@ export function App() {
                         onToggleSelect={toggleSelectPaper}
                         onInspect={handleInspect}
                         onInspectPassage={handleInspectPassage}
+                        onFindSimilar={handleFindSimilarPaper}
                         onSelectCategory={handleSelectCategory}
                       />
                     </div>
@@ -969,6 +1029,7 @@ export function App() {
                             setActiveLibraryItem(selected);
                           }
                         }}
+                        onFindSimilar={handleFindSimilarItem}
                         onSelectTag={(tag) => {
                           setUnifiedFacet(tag);
                           setUnifiedPage(1);
@@ -980,6 +1041,18 @@ export function App() {
               )}
             </div>
           </div>
+        ) : section === 'map' ? (
+          <SemanticMap
+            onOpenItem={(item) => void handleOpenLibraryItem(item)}
+            onFindSimilar={handleFindSimilarItem}
+            onConfigureEmbeddings={openEmbeddingsSettings}
+          />
+        ) : section === 'compare' ? (
+          <ModelComparisonPanel
+            onOpenItem={(item, pageNum) => void handleOpenLibraryItem(item, pageNum)}
+            onFindSimilar={handleFindSimilarItem}
+            onConfigureEmbeddings={openEmbeddingsSettings}
+          />
         ) : (
           <SourcesPanel
             catalogues={catalogues}
@@ -1020,6 +1093,7 @@ export function App() {
           void loadCatalogues();
           setUnifiedNonce((n) => n + 1);
         }}
+        onFindSimilar={handleFindSimilarItem}
       />
 
       <PaperDetailDialog
@@ -1045,6 +1119,15 @@ export function App() {
           void loadCatalogues();
           setUnifiedNonce((n) => n + 1);
         }}
+        onFindSimilar={handleFindSimilarPaper}
+      />
+
+      <SimilarItemsDialog
+        source={similarSource}
+        onClose={() => setSimilarSource(null)}
+        onOpenItem={(item, pageNum) => void handleOpenLibraryItem(item, pageNum)}
+        onHopSimilar={handleFindSimilarItem}
+        onConfigureEmbeddings={openEmbeddingsSettings}
       />
 
       {/* Centralized polite live region */}

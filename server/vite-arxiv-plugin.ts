@@ -179,15 +179,15 @@ function parseUnifiedQuery(params: URLSearchParams): UnifiedLibraryQuery {
 function parseItemRoute(rest: string): {
   catalogueId: string;
   itemId: string;
-  action: 'meta' | 'content' | 'raw' | 'download';
+  action: 'meta' | 'content' | 'raw' | 'download' | 'similar';
 } | null {
   const slashIdx = rest.indexOf('/');
   if (slashIdx === -1) return null;
   const catalogueId = decodeURIComponent(rest.slice(0, slashIdx));
   let itemPart = rest.slice(slashIdx + 1);
-  let action: 'meta' | 'content' | 'raw' | 'download' = 'meta';
+  let action: 'meta' | 'content' | 'raw' | 'download' | 'similar' = 'meta';
 
-  for (const suffix of ['content', 'raw', 'download'] as const) {
+  for (const suffix of ['content', 'raw', 'download', 'similar'] as const) {
     if (itemPart.endsWith(`/${suffix}`)) {
       action = suffix;
       itemPart = itemPart.slice(0, -(suffix.length + 1));
@@ -339,6 +339,27 @@ function createApiMiddleware(
             version: url.searchParams.get('version') ?? undefined,
           });
           sendJson(res, 200, status);
+          return;
+        }
+        if (req.method === 'GET' && parsed.action === 'similar') {
+          const modelSlug = url.searchParams.get('model') ?? undefined;
+          const sourceParam = url.searchParams.get('source') ?? url.searchParams.get('sources');
+          const sources = sourceParam
+            ? sourceParam.split(',').map((s) => s.trim().toLowerCase()).filter(Boolean)
+            : undefined;
+          const limitRaw = Number(url.searchParams.get('limit') ?? '20');
+          const limit = Number.isFinite(limitRaw)
+            ? Math.min(100, Math.max(1, Math.floor(limitRaw)))
+            : 20;
+          sendJson(
+            res,
+            200,
+            await hub.findSimilarItems(parsed.catalogueId, parsed.itemId, {
+              modelSlug,
+              sources,
+              limit,
+            }),
+          );
           return;
         }
         if (req.method === 'GET' && parsed.action === 'meta') {
@@ -518,6 +539,61 @@ function createApiMiddleware(
         return;
       }
 
+      if (req.method === 'POST' && pathname === '/api/semantic/map') {
+        let body: {
+          model?: string;
+          sources?: string[];
+          facet?: string;
+          limit?: number;
+        } = {};
+        try {
+          body = (await readJsonBody(req)) as typeof body;
+        } catch {
+          body = {};
+        }
+        sendJson(
+          res,
+          200,
+          await hub.buildSemanticMap({
+            modelSlug: body.model?.trim() || undefined,
+            sources: Array.isArray(body.sources) ? body.sources : undefined,
+            facet: body.facet?.trim() || undefined,
+            limit: body.limit,
+          }),
+        );
+        return;
+      }
+
+      if (req.method === 'POST' && pathname === '/api/semantic/compare') {
+        let body: {
+          q?: string;
+          models?: string[];
+          sources?: string[];
+          limit?: number;
+        };
+        try {
+          body = (await readJsonBody(req)) as typeof body;
+        } catch {
+          sendJson(res, 400, { error: 'Invalid JSON request body.' });
+          return;
+        }
+        if (!body?.q?.trim()) {
+          sendJson(res, 400, { error: 'Missing required field: q' });
+          return;
+        }
+        sendJson(
+          res,
+          200,
+          await hub.compareModelsSearch({
+            q: body.q.trim(),
+            modelSlugs: Array.isArray(body.models) ? body.models : undefined,
+            sources: Array.isArray(body.sources) ? body.sources : undefined,
+            limit: body.limit,
+          }),
+        );
+        return;
+      }
+
       if (req.method === 'GET' && pathname === '/api/status') {
         sendJson(res, 200, service.getStatus());
         return;
@@ -633,6 +709,34 @@ function createApiMiddleware(
         }
         const result = await service.queryPapers(query);
         sendJson(res, 200, result);
+        return;
+      }
+
+      if (
+        req.method === 'GET' &&
+        pathname.startsWith('/api/papers/') &&
+        pathname.endsWith('/similar')
+      ) {
+        const encodedId = pathname.slice('/api/papers/'.length, -'/similar'.length);
+        const id = decodeURIComponent(encodedId);
+        const modelSlug = url.searchParams.get('model') ?? undefined;
+        const sourceParam = url.searchParams.get('source') ?? url.searchParams.get('sources');
+        const sources = sourceParam
+          ? sourceParam.split(',').map((s) => s.trim().toLowerCase()).filter(Boolean)
+          : undefined;
+        const limitRaw = Number(url.searchParams.get('limit') ?? '20');
+        const limit = Number.isFinite(limitRaw)
+          ? Math.min(100, Math.max(1, Math.floor(limitRaw)))
+          : 20;
+        sendJson(
+          res,
+          200,
+          await hub.findSimilarItems('arxiv', id, {
+            modelSlug,
+            sources,
+            limit,
+          }),
+        );
         return;
       }
 

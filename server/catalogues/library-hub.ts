@@ -5,11 +5,18 @@ import type {
   CatalogueSummary,
   DocumentMarkdownResponse,
   LibraryItem,
+  ModelComparisonColumn,
+  ModelComparisonResponse,
   PaginatedLibraryResponse,
   PdfSource,
+  SemanticMapPoint,
+  SemanticMapResponse,
+  SimilarItemHit,
+  SimilarItemsResponse,
   UnifiedLibraryQuery,
 } from '../types.ts';
 import type { CatalogService } from '../catalog-service.ts';
+import { toCanonicalId } from '../chunker.ts';
 import { fuseReciprocalRank } from '../embeddings/hybrid-ranker.ts';
 import { SemanticService } from '../embeddings/semantic-service.ts';
 import { mergeUnifiedQualifiers } from '../query-parser.ts';
@@ -462,6 +469,160 @@ export class LibraryHub {
 
   readPersonalRawFile(itemId: string) {
     return this.personal.readRawFile(itemId);
+  }
+
+  async findSimilarItems(
+    catalogueId: CatalogueId,
+    itemId: string,
+    options: { modelSlug?: string; sources?: CatalogueId[]; limit?: number } = {},
+  ): Promise<SimilarItemsResponse> {
+    const start = Date.now();
+    const sourceItem = await this.getItem(catalogueId, itemId);
+    const res = this.semantic.findSimilarByItem({
+      catalogueId,
+      itemId,
+      modelSlug: options.modelSlug,
+      targetCatalogues: options.sources,
+      limit: options.limit,
+    });
+
+    const items: SimilarItemHit[] = [];
+    for (const hit of res.hits) {
+      const hydrated = await this.getItem(hit.catalogueId, hit.itemId);
+      if (hydrated) {
+        items.push({
+          item: hydrated,
+          score: hit.score,
+          bestPageNum: hit.pageNum,
+        });
+      }
+    }
+
+    return {
+      source: {
+        catalogueId,
+        itemId,
+        canonicalId: toCanonicalId(catalogueId, itemId),
+        title: sourceItem?.title,
+      },
+      modelSlug: res.modelSlug,
+      dims: res.dims,
+      items,
+      queryTimeMs: Date.now() - start,
+      error: res.error,
+    };
+  }
+
+  async buildSemanticMap(
+    options: {
+      modelSlug?: string;
+      sources?: CatalogueId[];
+      facet?: string;
+      limit?: number;
+    } = {},
+  ): Promise<SemanticMapResponse> {
+    const start = Date.now();
+    const res = this.semantic.getMapSamples({
+      modelSlug: options.modelSlug,
+      catalogueIds: options.sources,
+      limit: options.limit,
+    });
+
+    const facetLower = options.facet?.trim().toLowerCase() || '';
+    const points: SemanticMapPoint[] = [];
+    for (const sample of res.samples) {
+      const item = await this.getItem(sample.catalogueId, sample.itemId);
+      if (!item) continue;
+      if (
+        facetLower &&
+        !item.tags.some((t) => t.toLowerCase().includes(facetLower)) &&
+        item.format.toLowerCase() !== facetLower
+      ) {
+        continue;
+      }
+      points.push({
+        canonicalId: item.canonicalId,
+        catalogueId: item.catalogueId,
+        itemId: item.id,
+        title: item.title,
+        authors: item.authors,
+        primaryTag: item.tags[0] ?? item.format.toUpperCase(),
+        tags: item.tags,
+        format: item.format,
+        publishedDate: item.publishedDate,
+        downloaded: item.downloaded,
+        vector: sample.vector,
+      });
+    }
+
+    return {
+      modelSlug: res.modelSlug,
+      dims: res.dims,
+      totalIndexedItems: res.totalIndexedItems,
+      points,
+      queryTimeMs: Date.now() - start,
+      error: res.error,
+    };
+  }
+
+  async compareModelsSearch(options: {
+    q: string;
+    modelSlugs?: string[];
+    sources?: CatalogueId[];
+    limit?: number;
+  }): Promise<ModelComparisonResponse> {
+    const start = Date.now();
+    const rawCols = await this.semantic.compareModels({
+      q: options.q,
+      modelSlugs: options.modelSlugs,
+      catalogueIds: options.sources,
+      limit: options.limit,
+    });
+
+    const columns: ModelComparisonColumn[] = [];
+    const seenCounts = new Map<string, number>();
+
+    for (const col of rawCols) {
+      const items: SimilarItemHit[] = [];
+      for (const hit of col.hits) {
+        const hydrated = await this.getItem(hit.catalogueId, hit.itemId);
+        if (hydrated) {
+          items.push({
+            item: hydrated,
+            score: hit.score,
+            bestPageNum: hit.pageNum,
+          });
+          seenCounts.set(
+            hydrated.canonicalId,
+            (seenCounts.get(hydrated.canonicalId) ?? 0) + 1,
+          );
+        }
+      }
+      columns.push({
+        modelSlug: col.spec.slug,
+        modelName: col.spec.name,
+        dims: col.dims,
+        license: col.spec.license,
+        activeVectors: col.activeVectors,
+        latencyMs: col.latencyMs,
+        items,
+        error: col.error,
+      });
+    }
+
+    const overlapCanonicalIds =
+      columns.filter((c) => c.items.length > 0).length >= 2
+        ? Array.from(seenCounts.entries())
+            .filter(([, count]) => count >= 2)
+            .map(([id]) => id)
+        : [];
+
+    return {
+      query: options.q,
+      columns,
+      overlapCanonicalIds,
+      queryTimeMs: Date.now() - start,
+    };
   }
 
   dispose(): void {

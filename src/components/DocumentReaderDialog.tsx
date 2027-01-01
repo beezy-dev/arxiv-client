@@ -11,6 +11,7 @@ import {
   IconFileTypePdf,
   IconLayoutColumns,
   IconRefresh,
+  IconSparkles,
   IconX,
 } from '@tabler/icons-react';
 import * as pdfjsLib from 'pdfjs-dist';
@@ -35,6 +36,7 @@ export interface DocumentReaderDialogProps {
   onClose: () => void;
   onNotify: (message: string) => void;
   onDownloaded?: (item: LibraryItem) => void;
+  onFindSimilar?: (item: LibraryItem) => void;
 }
 
 type PersonalPdfView = 'pdf' | 'markdown' | 'side-by-side';
@@ -46,6 +48,7 @@ export function DocumentReaderDialog({
   onClose,
   onNotify,
   onDownloaded,
+  onFindSimilar,
 }: DocumentReaderDialogProps) {
   const dialogRef = useRef<HTMLDialogElement | null>(null);
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
@@ -314,6 +317,17 @@ export function DocumentReaderDialog({
                     <span>Side-by-Side</span>
                   </button>
                 </div>
+              )}
+
+              {onFindSimilar && (
+                <Button
+                  size="sm"
+                  variant="outline"
+                  onClick={() => onFindSimilar(item)}
+                >
+                  <IconSparkles className="size-3.5" aria-hidden="true" />
+                  <span>Find Similar</span>
+                </Button>
               )}
 
               {item.externalUrl && (

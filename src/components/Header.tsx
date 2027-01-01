@@ -1,6 +1,8 @@
 import {
   IconBook2,
+  IconChartDots,
   IconCloudDownload,
+  IconColumns,
   IconDatabase,
   IconDeviceDesktop,
   IconMoon,
@@ -13,7 +15,7 @@ import { Badge } from '@/components/ui/badge';
 import { Button } from '@/components/ui/button';
 import { cn } from '@/lib/utils';
 
-export type AppSection = 'catalogue' | 'bulk';
+export type AppSection = 'catalogue' | 'map' | 'compare' | 'bulk';
 
 export interface HeaderProps {
   activeSection: AppSection;
@@ -115,6 +117,34 @@ export function Header({
           >
             <IconBook2 className="size-4" aria-hidden="true" />
             <span>Library</span>
+          </button>
+          <button
+            type="button"
+            onClick={() => onSelectSection('map')}
+            aria-current={activeSection === 'map' ? 'page' : undefined}
+            className={cn(
+              'inline-flex items-center gap-1.5 rounded-md px-3 py-1.5 text-sm font-medium transition-colors cursor-pointer min-h-8',
+              activeSection === 'map'
+                ? 'bg-surface text-foreground shadow-xs'
+                : 'text-muted-foreground hover:text-foreground',
+            )}
+          >
+            <IconChartDots className="size-4" aria-hidden="true" />
+            <span>Semantic Map</span>
+          </button>
+          <button
+            type="button"
+            onClick={() => onSelectSection('compare')}
+            aria-current={activeSection === 'compare' ? 'page' : undefined}
+            className={cn(
+              'inline-flex items-center gap-1.5 rounded-md px-3 py-1.5 text-sm font-medium transition-colors cursor-pointer min-h-8',
+              activeSection === 'compare'
+                ? 'bg-surface text-foreground shadow-xs'
+                : 'text-muted-foreground hover:text-foreground',
+            )}
+          >
+            <IconColumns className="size-4" aria-hidden="true" />
+            <span>Compare</span>
           </button>
           <button
             type="button"

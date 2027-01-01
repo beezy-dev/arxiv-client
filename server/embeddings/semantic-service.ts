@@ -1,6 +1,7 @@
 import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
 import path from 'node:path';
 import type { CatalogueId, LibraryItem, PassageStoreLike } from '../types.ts';
+import { toCanonicalId } from '../chunker.ts';
 import {
   detectComputeEnvironment,
   type BackendKind,
@@ -118,6 +119,7 @@ export class SemanticService {
   private readonly validatedStores = new Set<string>();
   private activeBackend: EmbeddingBackend | null = null;
   private activeBackendKey: string | null = null;
+  private readonly modelBackends = new Map<string, EmbeddingBackend>();
   private readonly activeDownloads = new Map<string, Promise<unknown>>();
 
   private indexStatus: SemanticIndexJobStatus = {
@@ -358,6 +360,338 @@ export class SemanticService {
 
   cancelModelDownload(slug: string): boolean {
     return this.downloader.cancel(slug);
+  }
+
+  resolveStoreDims(modelSlug: string, requestedDims?: number): number {
+    const spec = getModelSpec(modelSlug);
+    if (!spec) {
+      throw new UnknownModelError(modelSlug);
+    }
+    if (requestedDims !== undefined) {
+      if (!spec.supportedDims.includes(requestedDims)) {
+        throw new Error(
+          `Invalid dimension ${requestedDims} for '${spec.slug}'. Supported: ${spec.supportedDims.join(', ')}`,
+        );
+      }
+      return requestedDims;
+    }
+    if (modelSlug === this.settings.activeModelSlug) {
+      return this.settings.activeDims;
+    }
+    return spec.defaultDims;
+  }
+
+  private async ensureBackendForModel(
+    spec: EmbeddingModelSpec,
+    dims: number,
+  ): Promise<{ backend: EmbeddingBackend; store: VectorStore }> {
+    const env = this.getEnvironment();
+    const manifest = this.downloader.getInstalledManifest(spec.slug);
+    const format: ModelArtifactFormat = manifest?.format ?? spec.artifacts[0].format;
+    const key = `${spec.slug}:${dims}:${this.settings.preferredBackend}:${format}`;
+
+    let backend =
+      this.activeBackendKey === key && this.activeBackend
+        ? this.activeBackend
+        : this.modelBackends.get(key) ?? null;
+
+    if (!backend) {
+      backend = this.backendFactory({
+        spec,
+        dims,
+        modelDir: this.downloader.getModelDir(spec.slug),
+        format,
+        env,
+        preferredBackend: this.settings.preferredBackend,
+        cacheDir: this.cacheDir,
+      });
+      this.modelBackends.set(key, backend);
+    }
+
+    await backend.load();
+    const store = this.getStore(spec.slug, dims);
+
+    const validationKey = `${key}|${store.storeSlug}`;
+    if (!this.validatedStores.has(validationKey)) {
+      const [probe] = await backend.embedBatch([DEFAULT_PROBE_TEXT], 'document');
+      if (store.getStats().hasProbe) {
+        store.validateProbe(probe);
+      } else if (probe) {
+        store.setProbeVector(probe, {
+          pooling: spec.pooling,
+          queryPrefix: spec.queryPrefix,
+          documentPrefix: spec.documentPrefix,
+        });
+      }
+      this.validatedStores.add(validationKey);
+    }
+
+    return { backend, store };
+  }
+
+  listIndexedModels(): Array<{
+    spec: EmbeddingModelSpec;
+    dims: number;
+    activeVectors: number;
+  }> {
+    const found: Array<{
+      spec: EmbeddingModelSpec;
+      dims: number;
+      activeVectors: number;
+    }> = [];
+    for (const spec of BUILTIN_EMBEDDING_MODELS) {
+      const candidates = Array.from(
+        new Set([
+          ...(spec.slug === this.settings.activeModelSlug ? [this.settings.activeDims] : []),
+          spec.defaultDims,
+          ...spec.supportedDims,
+        ]),
+      );
+      for (const dims of candidates) {
+        if (!this.hasVectorFiles(spec.slug, dims)) continue;
+        const stats = this.getStore(spec.slug, dims).getStats();
+        if (stats.activeVectors > 0) {
+          found.push({ spec, dims, activeVectors: stats.activeVectors });
+          break;
+        }
+      }
+    }
+    return found;
+  }
+
+  /**
+   * Nearest-neighbor lookup reading the source item's vector directly from `vecs.bin`
+   * (zero model re-embedding).
+   */
+  findSimilarByItem(options: {
+    catalogueId: CatalogueId;
+    itemId: string;
+    modelSlug?: string;
+    dims?: number;
+    targetCatalogues?: CatalogueId[];
+    limit?: number;
+  }): {
+    modelSlug: string;
+    dims: number;
+    hits: VectorSearchHit[];
+    queryTimeMs: number;
+    error?: string;
+  } {
+    const start = Date.now();
+    const modelSlug = options.modelSlug?.trim() || this.settings.activeModelSlug;
+    const dims = this.resolveStoreDims(modelSlug, options.dims);
+    const limit = Math.min(100, Math.max(1, Math.floor(options.limit ?? 20)));
+
+    if (!this.hasVectorFiles(modelSlug, dims)) {
+      return {
+        modelSlug,
+        dims,
+        hits: [],
+        queryTimeMs: Date.now() - start,
+        error: `No semantic index built yet for ${modelSlug} (${dims}d).`,
+      };
+    }
+
+    const store = this.getStore(modelSlug, dims);
+    const itemVec = store.getItemVector(options.catalogueId, options.itemId);
+    if (!itemVec) {
+      return {
+        modelSlug,
+        dims,
+        hits: [],
+        queryTimeMs: Date.now() - start,
+        error: `Item '${toCanonicalId(options.catalogueId, options.itemId)}' is not indexed in ${modelSlug} (${dims}d) yet.`,
+      };
+    }
+
+    const sourceCanonical = toCanonicalId(options.catalogueId, options.itemId);
+    const rawHits = store.search(itemVec.vector, {
+      topK: Math.min(250, (limit + 1) * 4),
+      shortlistK: 480,
+      catalogueIds: options.targetCatalogues,
+    });
+
+    const bestByCanonical = new Map<string, VectorSearchHit>();
+    for (const hit of rawHits) {
+      if (hit.canonicalId === sourceCanonical) continue;
+      const prev = bestByCanonical.get(hit.canonicalId);
+      if (!prev || hit.score > prev.score) {
+        bestByCanonical.set(hit.canonicalId, hit);
+      }
+    }
+
+    const hits = Array.from(bestByCanonical.values())
+      .sort((a, b) => b.score - a.score)
+      .slice(0, limit);
+
+    return {
+      modelSlug,
+      dims,
+      hits,
+      queryTimeMs: Date.now() - start,
+    };
+  }
+
+  getMapSamples(options: {
+    modelSlug?: string;
+    dims?: number;
+    catalogueIds?: CatalogueId[];
+    limit?: number;
+  }): {
+    modelSlug: string;
+    dims: number;
+    samples: Array<{
+      catalogueId: CatalogueId;
+      itemId: string;
+      canonicalId: string;
+      vector: number[];
+    }>;
+    totalIndexedItems: number;
+    queryTimeMs: number;
+    error?: string;
+  } {
+    const start = Date.now();
+    const modelSlug = options.modelSlug?.trim() || this.settings.activeModelSlug;
+    const dims = this.resolveStoreDims(modelSlug, options.dims);
+
+    if (!this.hasVectorFiles(modelSlug, dims)) {
+      return {
+        modelSlug,
+        dims,
+        samples: [],
+        totalIndexedItems: 0,
+        queryTimeMs: Date.now() - start,
+        error: `No semantic index built yet for ${modelSlug} (${dims}d).`,
+      };
+    }
+
+    const store = this.getStore(modelSlug, dims);
+    const res = store.sampleItemVectors({
+      catalogueIds: options.catalogueIds,
+      limit: options.limit,
+    });
+    return {
+      modelSlug,
+      dims,
+      samples: res.samples,
+      totalIndexedItems: res.totalIndexedItems,
+      queryTimeMs: Date.now() - start,
+    };
+  }
+
+  async compareModels(options: {
+    q: string;
+    modelSlugs?: string[];
+    catalogueIds?: CatalogueId[];
+    limit?: number;
+  }): Promise<
+    Array<{
+      spec: EmbeddingModelSpec;
+      dims: number;
+      activeVectors: number;
+      latencyMs: number;
+      hits: VectorSearchHit[];
+      error?: string;
+    }>
+  > {
+    const limit = Math.min(30, Math.max(1, Math.floor(options.limit ?? 10)));
+    const query = options.q.trim();
+
+    let targets: Array<{ spec: EmbeddingModelSpec; dims: number }>;
+    if (options.modelSlugs && options.modelSlugs.length > 0) {
+      targets = options.modelSlugs.map((slug) => {
+        const spec = getModelSpec(slug);
+        if (!spec) throw new UnknownModelError(slug);
+        return { spec, dims: this.resolveStoreDims(slug) };
+      });
+    } else {
+      const indexed = this.listIndexedModels();
+      if (indexed.length > 0) {
+        targets = indexed.map((entry) => ({ spec: entry.spec, dims: entry.dims }));
+      } else {
+        const fallbackSpec = getModelSpec(this.settings.activeModelSlug)!;
+        targets = [{ spec: fallbackSpec, dims: this.settings.activeDims }];
+      }
+    }
+
+    const columns: Array<{
+      spec: EmbeddingModelSpec;
+      dims: number;
+      activeVectors: number;
+      latencyMs: number;
+      hits: VectorSearchHit[];
+      error?: string;
+    }> = [];
+
+    for (const target of targets) {
+      const colStart = Date.now();
+      if (!this.hasVectorFiles(target.spec.slug, target.dims)) {
+        columns.push({
+          spec: target.spec,
+          dims: target.dims,
+          activeVectors: 0,
+          latencyMs: Date.now() - colStart,
+          hits: [],
+          error: `No semantic index built yet for ${target.spec.slug} (${target.dims}d).`,
+        });
+        continue;
+      }
+
+      const store = this.getStore(target.spec.slug, target.dims);
+      const activeVectors = store.getStats().activeVectors;
+      if (activeVectors === 0) {
+        columns.push({
+          spec: target.spec,
+          dims: target.dims,
+          activeVectors: 0,
+          latencyMs: Date.now() - colStart,
+          hits: [],
+          error: `Semantic vector store for ${target.spec.slug} is empty.`,
+        });
+        continue;
+      }
+
+      try {
+        const { backend } = await this.ensureBackendForModel(target.spec, target.dims);
+        const [queryVector] = await backend.embedBatch([query], 'query');
+        if (!queryVector) {
+          throw new Error('Embedding backend returned no vector.');
+        }
+        const rawHits = store.search(queryVector, {
+          topK: Math.min(200, limit * 4),
+          shortlistK: 480,
+          catalogueIds: options.catalogueIds,
+        });
+        const bestByCanonical = new Map<string, VectorSearchHit>();
+        for (const hit of rawHits) {
+          const prev = bestByCanonical.get(hit.canonicalId);
+          if (!prev || hit.score > prev.score) {
+            bestByCanonical.set(hit.canonicalId, hit);
+          }
+        }
+        const hits = Array.from(bestByCanonical.values())
+          .sort((a, b) => b.score - a.score)
+          .slice(0, limit);
+        columns.push({
+          spec: target.spec,
+          dims: target.dims,
+          activeVectors,
+          latencyMs: Date.now() - colStart,
+          hits,
+        });
+      } catch (err) {
+        columns.push({
+          spec: target.spec,
+          dims: target.dims,
+          activeVectors,
+          latencyMs: Date.now() - colStart,
+          hits: [],
+          error: err instanceof Error ? err.message : String(err),
+        });
+      }
+    }
+
+    return columns;
   }
 
   private async ensureBackend(): Promise<{ backend: EmbeddingBackend; store: VectorStore; spec: EmbeddingModelSpec }> {
@@ -714,6 +1048,10 @@ export class SemanticService {
       this.activeBackend = null;
       this.activeBackendKey = null;
     }
+    for (const backend of this.modelBackends.values()) {
+      await backend.unload();
+    }
+    this.modelBackends.clear();
     for (const store of this.stores.values()) {
       store.close();
     }

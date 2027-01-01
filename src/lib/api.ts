@@ -20,6 +20,12 @@ import type {
   SemanticIndexJobStatus,
   SemanticSettings,
   SemanticStatusResponse,
+  SimilarItemHit,
+  SimilarItemsResponse,
+  SemanticMapPoint,
+  SemanticMapResponse,
+  ModelComparisonColumn,
+  ModelComparisonResponse,
 } from '../../server/types.ts';
 import { encodeArxivIdForPath, gcsJsonApiUrl } from './arxiv.ts';
 
@@ -389,6 +395,62 @@ export async function cancelSemanticModelDownload(
   return (await res.json()) as { cancelled: boolean };
 }
 
+export async function fetchSimilarItems(
+  catalogueId: string,
+  itemId: string,
+  options?: { model?: string; sources?: string[]; limit?: number },
+  signal?: AbortSignal,
+): Promise<SimilarItemsResponse> {
+  const qs = new URLSearchParams();
+  if (options?.model) qs.set('model', options.model);
+  if (options?.sources?.length) qs.set('source', options.sources.join(','));
+  if (options?.limit !== undefined) qs.set('limit', String(options.limit));
+  const queryStr = qs.toString();
+  const res = await fetch(
+    `/api/items/${encodeURIComponent(catalogueId)}/${encodeArxivIdForPath(itemId)}/similar${queryStr ? `?${queryStr}` : ''}`,
+    { signal },
+  );
+  if (!res.ok) {
+    const body = (await res.json().catch(() => null)) as { error?: string } | null;
+    throw new Error(body?.error ?? `Failed to find similar items (${res.status})`);
+  }
+  return (await res.json()) as SimilarItemsResponse;
+}
+
+export async function fetchSemanticMap(
+  options?: { model?: string; sources?: string[]; facet?: string; limit?: number },
+  signal?: AbortSignal,
+): Promise<SemanticMapResponse> {
+  const res = await fetch('/api/semantic/map', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(options ?? {}),
+    signal,
+  });
+  if (!res.ok) {
+    const body = (await res.json().catch(() => null)) as { error?: string } | null;
+    throw new Error(body?.error ?? `Failed to load semantic map (${res.status})`);
+  }
+  return (await res.json()) as SemanticMapResponse;
+}
+
+export async function compareSemanticModels(
+  options: { q: string; models?: string[]; sources?: string[]; limit?: number },
+  signal?: AbortSignal,
+): Promise<ModelComparisonResponse> {
+  const res = await fetch('/api/semantic/compare', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(options),
+    signal,
+  });
+  if (!res.ok) {
+    const body = (await res.json().catch(() => null)) as { error?: string } | null;
+    throw new Error(body?.error ?? `Failed to compare models (${res.status})`);
+  }
+  return (await res.json()) as ModelComparisonResponse;
+}
+
 export async function updateSemanticSettings(
   patch: Partial<SemanticSettings>,
 ): Promise<{ settings: SemanticSettings; status: SemanticStatusResponse }> {
@@ -442,9 +504,15 @@ export type {
   EmbeddingModelView,
   IndexingTier,
   LibraryItem,
+  ModelComparisonColumn,
+  ModelComparisonResponse,
   SemanticIndexJobStatus,
+  SemanticMapPoint,
+  SemanticMapResponse,
   SemanticSettings,
   SemanticStatusResponse,
+  SimilarItemHit,
+  SimilarItemsResponse,
 };
 
 export async function triggerIndexRebuild(): Promise<IndexStatus> {

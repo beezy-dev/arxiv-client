@@ -14,6 +14,7 @@ import {
   IconFileTypePdf,
   IconMenu2,
   IconPlus,
+  IconSparkles,
 } from '@tabler/icons-react';
 import type { ArxivPaper, PassageMatch } from '../../server/types.ts';
 import {
@@ -34,6 +35,7 @@ export interface PaperTableProps {
   onToggleSelect: (paper: ArxivPaper) => void;
   onInspect: (paper: ArxivPaper, initialLayout?: 'split' | 'pdf') => void;
   onInspectPassage?: (paper: ArxivPaper, passage: PassageMatch) => void;
+  onFindSimilar?: (paper: ArxivPaper) => void;
   onSelectCategory: (category: string) => void;
 }
 
@@ -42,6 +44,7 @@ interface RowActionsMenuProps {
   isSelected: boolean;
   onToggleSelect: (paper: ArxivPaper) => void;
   onInspect: (paper: ArxivPaper, initialLayout?: 'split' | 'pdf') => void;
+  onFindSimilar?: (paper: ArxivPaper) => void;
 }
 
 function getMenuItems(container: HTMLElement | null): HTMLElement[] {
@@ -83,6 +86,7 @@ function RowActionsMenu({
   isSelected,
   onToggleSelect,
   onInspect,
+  onFindSimilar,
 }: RowActionsMenuProps) {
   const rawId = useId();
   const triggerId = `paper-actions-trigger-${rawId.replace(/[^a-zA-Z0-9_-]/g, '')}`;
@@ -376,6 +380,21 @@ function RowActionsMenu({
             <span>Read PDF</span>
           </button>
 
+          {onFindSimilar && (
+            <button
+              type="button"
+              role={itemRole}
+              className="row-action-item"
+              onClick={() => {
+                closeMenu(true);
+                onFindSimilar(paper);
+              }}
+            >
+              <IconSparkles className="size-4 shrink-0" aria-hidden="true" />
+              <span>Find similar items</span>
+            </button>
+          )}
+
           <button
             type="button"
             role={itemRole}
@@ -450,6 +469,7 @@ export function PaperTable({
   onToggleSelect,
   onInspect,
   onInspectPassage,
+  onFindSimilar,
   onSelectCategory,
 }: PaperTableProps) {
   return (
@@ -560,6 +580,7 @@ export function PaperTable({
                     isSelected={isSelected}
                     onToggleSelect={onToggleSelect}
                     onInspect={onInspect}
+                    onFindSimilar={onFindSimilar}
                   />
                 </td>
               </tr>

@@ -7,6 +7,7 @@ import {
   IconLayoutColumns,
   IconNotes,
   IconPlus,
+  IconSparkles,
   IconX,
 } from '@tabler/icons-react';
 import type { ArxivPaper } from '../../server/types.ts';
@@ -38,6 +39,7 @@ export interface PaperDetailDialogProps {
   onClose: () => void;
   onNotify: (message: string) => void;
   onDownloaded?: (paper: ArxivPaper) => void;
+  onFindSimilar?: (paper: ArxivPaper) => void;
 }
 
 export function PaperDetailDialog({
@@ -52,6 +54,7 @@ export function PaperDetailDialog({
   onClose,
   onNotify,
   onDownloaded,
+  onFindSimilar,
 }: PaperDetailDialogProps) {
   const dialogRef = useRef<HTMLDialogElement | null>(null);
   const [layout, setLayout] = useState<DialogLayoutMode>(initialLayout);
@@ -221,6 +224,17 @@ export function PaperDetailDialog({
                   <span>PDF</span>
                 </button>
               </div>
+
+              {onFindSimilar && (
+                <Button
+                  variant="outline"
+                  size="sm"
+                  onClick={() => onFindSimilar(paper)}
+                >
+                  <IconSparkles className="size-3.5" aria-hidden="true" />
+                  <span>Find Similar</span>
+                </Button>
+              )}
 
               <Button
                 variant={isSelected ? 'soft' : 'outline'}

@@ -3,6 +3,7 @@ import {
   IconExternalLink,
   IconFileTypePdf,
   IconQuote,
+  IconSparkles,
 } from '@tabler/icons-react';
 import type { ArxivPaper, PassageMatch } from '../../server/types.ts';
 import {
@@ -25,6 +26,7 @@ export interface PaperCardProps {
   onToggleSelect: (paper: ArxivPaper) => void;
   onInspect: (paper: ArxivPaper, initialLayout?: 'split' | 'pdf') => void;
   onInspectPassage?: (paper: ArxivPaper, passage: PassageMatch) => void;
+  onFindSimilar?: (paper: ArxivPaper) => void;
   onSelectCategory: (category: string) => void;
 }
 
@@ -35,6 +37,7 @@ export function PaperCard({
   onToggleSelect,
   onInspect,
   onInspectPassage,
+  onFindSimilar,
   onSelectCategory,
 }: PaperCardProps) {
   const links = getArxivLinks(paper);
@@ -190,6 +193,18 @@ export function PaperCard({
           <IconFileTypePdf className="size-3.5" aria-hidden="true" />
           <span>Read PDF</span>
         </Button>
+
+        {onFindSimilar && (
+          <Button
+            size="sm"
+            variant="outline"
+            onClick={() => onFindSimilar(paper)}
+            aria-label={`Find items similar to ${paper.id}`}
+          >
+            <IconSparkles className="size-3.5" aria-hidden="true" />
+            <span>Find Similar</span>
+          </Button>
+        )}
 
         <Button asChild size="sm" variant="outline">
           <a

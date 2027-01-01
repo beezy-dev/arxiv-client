@@ -23,11 +23,13 @@ import {
   codeByteLength,
   dotProductFloat32WithFp16,
   encodeFp16Vector,
+  float16ToFloat32,
   hammingShortlist,
   quantizeVectorToBits,
 } from './binary-scan.ts';
 import {
   cosineSimilarity,
+  l2Normalize,
   makeVectorStoreSlug,
   type PoolingMode,
 } from './model-catalog.ts';
@@ -595,6 +597,177 @@ export class VectorStore {
         };
       })
       .filter((x): x is VectorSearchHit => x !== null);
+  }
+
+  /**
+   * Reads an item's stored fp16 vector(s) directly from `vecs.bin` (zero model inference).
+   * If multiple passage chunks exist for the item, averages and L2-normalizes them.
+   */
+  getItemVector(
+    catalogueId: CatalogueId,
+    itemId: string,
+  ): { vector: Float32Array; slotCount: number; dims: number } | null {
+    const rows = this.db
+      .prepare(
+        `SELECT slot FROM vector_slots
+         WHERE catalogue_id = ? AND item_id = ? AND deleted = 0
+         ORDER BY slot ASC`,
+      )
+      .all(catalogueId, itemId) as Array<{ slot: number | bigint }>;
+
+    if (rows.length === 0) return null;
+
+    const vecsSize = existsSync(this.vecsPath) ? statSync(this.vecsPath).size : 0;
+    const sum = new Float32Array(this.dims);
+    const singleVecBytes = Buffer.allocUnsafe(this.vecBytes);
+    const singleVecAligned = new Uint16Array(this.dims);
+    const singleVecByteView = new Uint8Array(
+      singleVecAligned.buffer,
+      0,
+      this.vecBytes,
+    );
+    let readCount = 0;
+
+    const fd = openSync(this.vecsPath, 'r');
+    try {
+      for (const r of rows) {
+        const slot = Number(r.slot);
+        const offset = slot * this.vecBytes;
+        if (offset < 0 || offset + this.vecBytes > vecsSize) continue;
+        const bytesRead = readSync(fd, singleVecBytes, 0, this.vecBytes, offset);
+        if (bytesRead < this.vecBytes) continue;
+        singleVecByteView.set(singleVecBytes);
+        for (let d = 0; d < this.dims; d += 1) {
+          sum[d] += float16ToFloat32(singleVecAligned[d]);
+        }
+        readCount += 1;
+      }
+    } finally {
+      closeSync(fd);
+    }
+
+    if (readCount === 0) return null;
+    if (readCount > 1) {
+      const inv = 1 / readCount;
+      for (let d = 0; d < this.dims; d += 1) {
+        sum[d] *= inv;
+      }
+    }
+    return {
+      vector: l2Normalize(sum),
+      slotCount: readCount,
+      dims: this.dims,
+    };
+  }
+
+  /**
+   * Samples one representative vector per active `(catalogue_id, item_id)` with
+   * fair round-robin stratification across catalogues when total > limit.
+   */
+  sampleItemVectors(
+    options: { catalogueIds?: CatalogueId[]; limit?: number } = {},
+  ): {
+    samples: Array<{
+      catalogueId: CatalogueId;
+      itemId: string;
+      canonicalId: string;
+      vector: number[];
+    }>;
+    totalIndexedItems: number;
+  } {
+    const limit = Math.min(5000, Math.max(1, Math.floor(options.limit ?? 2000)));
+    const where: string[] = ['deleted = 0'];
+    const params: unknown[] = [];
+    if (options.catalogueIds && options.catalogueIds.length > 0) {
+      where.push('catalogue_id IN (SELECT value FROM json_each(?))');
+      params.push(JSON.stringify(options.catalogueIds));
+    }
+
+    const rows = this.db
+      .prepare(
+        `SELECT catalogue_id, item_id, MIN(slot) AS slot
+         FROM vector_slots
+         WHERE ${where.join(' AND ')}
+         GROUP BY catalogue_id, item_id
+         ORDER BY slot ASC`,
+      )
+      .all(...params) as Array<{
+      catalogue_id: string;
+      item_id: string;
+      slot: number | bigint;
+    }>;
+
+    const totalIndexedItems = rows.length;
+    if (totalIndexedItems === 0) {
+      return { samples: [], totalIndexedItems: 0 };
+    }
+
+    let chosen = rows;
+    if (rows.length > limit) {
+      const buckets = new Map<string, typeof rows>();
+      for (const row of rows) {
+        const list = buckets.get(row.catalogue_id) ?? [];
+        list.push(row);
+        buckets.set(row.catalogue_id, list);
+      }
+      const bucketList = Array.from(buckets.values());
+      const stratified: typeof rows = [];
+      let cursor = 0;
+      while (stratified.length < limit) {
+        let added = false;
+        for (const b of bucketList) {
+          if (cursor < b.length && stratified.length < limit) {
+            stratified.push(b[cursor]);
+            added = true;
+          }
+        }
+        if (!added) break;
+        cursor += 1;
+      }
+      chosen = stratified;
+    }
+
+    const vecsSize = existsSync(this.vecsPath) ? statSync(this.vecsPath).size : 0;
+    const singleVecBytes = Buffer.allocUnsafe(this.vecBytes);
+    const singleVecAligned = new Uint16Array(this.dims);
+    const singleVecByteView = new Uint8Array(
+      singleVecAligned.buffer,
+      0,
+      this.vecBytes,
+    );
+
+    const samples: Array<{
+      catalogueId: CatalogueId;
+      itemId: string;
+      canonicalId: string;
+      vector: number[];
+    }> = [];
+
+    const fd = openSync(this.vecsPath, 'r');
+    try {
+      for (const row of chosen) {
+        const slot = Number(row.slot);
+        const offset = slot * this.vecBytes;
+        if (offset < 0 || offset + this.vecBytes > vecsSize) continue;
+        const bytesRead = readSync(fd, singleVecBytes, 0, this.vecBytes, offset);
+        if (bytesRead < this.vecBytes) continue;
+        singleVecByteView.set(singleVecBytes);
+        const vector = new Array<number>(this.dims);
+        for (let d = 0; d < this.dims; d += 1) {
+          vector[d] = Math.round(float16ToFloat32(singleVecAligned[d]) * 10000) / 10000;
+        }
+        samples.push({
+          catalogueId: row.catalogue_id,
+          itemId: row.item_id,
+          canonicalId: toCanonicalId(row.catalogue_id, row.item_id),
+          vector,
+        });
+      }
+    } finally {
+      closeSync(fd);
+    }
+
+    return { samples, totalIndexedItems };
   }
 
   getStats(): VectorStoreStats {

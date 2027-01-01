@@ -141,6 +141,67 @@ export interface SemanticStatusResponse {
   indexing: SemanticIndexJobStatus;
 }
 
+export interface SimilarItemHit {
+  item: LibraryItem;
+  score: number;
+  bestPageNum?: number;
+}
+
+export interface SimilarItemsResponse {
+  source: {
+    catalogueId: CatalogueId;
+    itemId: string;
+    canonicalId: string;
+    title?: string;
+  };
+  modelSlug: string;
+  dims: number;
+  items: SimilarItemHit[];
+  queryTimeMs: number;
+  error?: string;
+}
+
+export interface SemanticMapPoint {
+  canonicalId: string;
+  catalogueId: CatalogueId;
+  itemId: string;
+  title: string;
+  authors: string;
+  primaryTag: string;
+  tags: string[];
+  format: ItemFormat;
+  publishedDate?: string;
+  downloaded: boolean;
+  vector: number[];
+}
+
+export interface SemanticMapResponse {
+  modelSlug: string;
+  dims: number;
+  totalIndexedItems: number;
+  points: SemanticMapPoint[];
+  queryTimeMs: number;
+  error?: string;
+}
+
+export interface ModelComparisonColumn {
+  modelSlug: string;
+  modelName: string;
+  dims: number;
+  license: ModelLicense;
+  activeVectors: number;
+  latencyMs: number;
+  items: SimilarItemHit[];
+  error?: string;
+}
+
+export interface ModelComparisonResponse {
+  query: string;
+  columns: ModelComparisonColumn[];
+  overlapCanonicalIds: string[];
+  queryTimeMs: number;
+}
+
 export interface PassageChunkRow {
   catalogueId: CatalogueId;
   itemId: string;

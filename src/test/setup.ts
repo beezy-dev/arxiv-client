@@ -26,6 +26,20 @@ if (typeof HTMLCanvasElement !== 'undefined') {
     save: () => {},
     restore: () => {},
     fillRect: () => {},
+    beginPath: () => {},
+    closePath: () => {},
+    arc: () => {},
+    fill: () => {},
+    stroke: () => {},
+    moveTo: () => {},
+    lineTo: () => {},
+    translate: () => {},
+    scale: () => {},
+    fillText: () => {},
+    fillStyle: '',
+    strokeStyle: '',
+    lineWidth: 1,
+    globalAlpha: 1,
   })) as unknown as typeof HTMLCanvasElement.prototype.getContext;
 }
 

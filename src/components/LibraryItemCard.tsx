@@ -2,6 +2,7 @@ import {
   IconBook2,
   IconCheck,
   IconExternalLink,
+  IconSparkles,
 } from '@tabler/icons-react';
 import type { LibraryItem, PassageMatch } from '../../server/types.ts';
 import { Badge } from '@/components/ui/badge';
@@ -15,6 +16,7 @@ export interface LibraryItemCardProps {
   passages?: PassageMatch[];
   onOpen: (item: LibraryItem) => void;
   onInspectPassage?: (item: LibraryItem, passage: PassageMatch) => void;
+  onFindSimilar?: (item: LibraryItem) => void;
   onSelectTag?: (tag: string) => void;
 }
 
@@ -29,6 +31,7 @@ export function LibraryItemCard({
   passages,
   onOpen,
   onInspectPassage,
+  onFindSimilar,
   onSelectTag,
 }: LibraryItemCardProps) {
   const sourceLabel = SOURCE_LABELS[item.catalogueId] ?? item.catalogueId;
@@ -152,6 +155,18 @@ export function LibraryItemCard({
           <IconBook2 className="size-3.5" aria-hidden="true" />
           <span>{item.downloaded ? 'Read' : 'Inspect / Download'}</span>
         </Button>
+
+        {onFindSimilar && (
+          <Button
+            size="sm"
+            variant="outline"
+            onClick={() => onFindSimilar(item)}
+            aria-label={`Find items similar to ${item.title}`}
+          >
+            <IconSparkles className="size-3.5" aria-hidden="true" />
+            <span>Find Similar</span>
+          </Button>
+        )}
 
         {item.externalUrl && (
           <Button asChild size="sm" variant="outline">

@@ -1053,6 +1053,81 @@ export const AGENT_TOOLS: AgentToolDefinition[] = [
     },
   },
   {
+    name: 'similar_items',
+    cliAlias: 'similar',
+    positionalArg: 'id',
+    description:
+      'Find semantically similar items across arXiv, Project Gutenberg, and Personal Library directly from stored vectors (zero re-embedding). Alias: similar_papers.',
+    inputSchema: {
+      type: 'object',
+      additionalProperties: false,
+      required: ['id'],
+      properties: {
+        id: {
+          type: 'string',
+          description: 'Item identifier (e.g. 0704.0001, 1342, or personal path).',
+        },
+        catalogue: {
+          type: 'string',
+          enum: ['arxiv', 'gutenberg', 'personal'],
+          default: 'arxiv',
+          description: 'Source catalogue of the item.',
+        },
+        model: {
+          type: 'string',
+          description: 'Optional embedding model slug.',
+        },
+        source: {
+          type: 'string',
+          description: 'Optional target catalogue filter (arxiv, gutenberg, personal).',
+        },
+        limit: {
+          type: 'integer',
+          minimum: 1,
+          maximum: 50,
+          default: 10,
+          description: 'Maximum number of similar items to return.',
+        },
+      },
+    },
+    examples: [
+      { description: 'Find papers & books similar to an arXiv paper', args: { id: '0704.0001', catalogue: 'arxiv', limit: 10 } },
+    ],
+    async execute(args, ctx) {
+      if (!ctx.hub) {
+        return {
+          text: 'Unified library hub is not initialized in this context.',
+          structuredContent: { error: 'Unified library hub unavailable.' },
+          isError: true,
+        };
+      }
+      const id = String(args.id).trim();
+      const catalogue = (args.catalogue as string | undefined) ?? 'arxiv';
+      const modelSlug = (args.model as string | undefined) || undefined;
+      const sourceFilter = args.source ? [String(args.source)] : undefined;
+      const limit = (args.limit as number | undefined) ?? 10;
+
+      const res = await ctx.hub.findSimilarItems(catalogue, id, {
+        modelSlug,
+        sources: sourceFilter,
+        limit,
+      });
+
+      const lines = res.items.map(
+        (hit, idx) =>
+          `${idx + 1}. ${hit.item.canonicalId} (${Math.round(hit.score * 100)}%) — ${hit.item.title}`,
+      );
+      if (lines.length === 0) {
+        lines.push(res.error ?? `No similar items found for ${catalogue}:${id}.`);
+      }
+
+      return {
+        text: lines.join('\n'),
+        structuredContent: { ...res },
+      };
+    },
+  },
+  {
     name: 'semantic_status',
     cliAlias: 'semantic',
     description:
@@ -1123,7 +1198,8 @@ export const AGENT_TOOLS: AgentToolDefinition[] = [
 ];
 
 export function findAgentTool(nameOrAlias: string): AgentToolDefinition | undefined {
+  const normalized = nameOrAlias === 'similar_papers' ? 'similar_items' : nameOrAlias;
   return AGENT_TOOLS.find(
-    (t) => t.name === nameOrAlias || t.cliAlias === nameOrAlias,
+    (t) => t.name === normalized || t.cliAlias === normalized,
   );
 }
